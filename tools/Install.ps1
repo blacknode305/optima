@@ -20,15 +20,47 @@ $cli = "$env:ANDROID_HOME\cmdline-tools\latest"
 $env:Path = "$flutter\bin;$env:JAVA_HOME\bin;$cli\bin;$env:ANDROID_HOME\platform-tools;$env:Path"
 foreach ($command in 'git.exe','curl.exe','tar.exe') { Get-Command $command | Out-Null }
 New-Item -ItemType Directory -Force -Path "$root\downloads" | Out-Null
+function Get-OptimaArchive($name,$url,$digest,$zip) {
+  $part = "$zip.part"
+  $sources = @($url)
+  if ($name -eq 'flutter-3.50.3') {
+    $sources += 'https://www.googleapis.com/download/storage/v1/b/flutter_infra_release/o/releases%2Fstable%2Fwindows%2Fflutter_windows_3.50.3-stable.zip?alt=media'
+  }
+  for ($attempt = 0; $attempt -lt 5; $attempt++) {
+    $source = $sources[$attempt % $sources.Count]
+    $offset = 0
+    if (Test-Path -LiteralPath $part -PathType Leaf) {
+      $offset = (Get-Item -LiteralPath $part).Length
+      if ($attempt -eq 0 -and (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash -eq $digest) {
+        Move-Item -LiteralPath $part -Destination $zip -Force
+        return
+      }
+    }
+    Write-Host "Downloading $name (attempt $($attempt + 1)/5, offset $offset bytes) from $source"
+    & curl.exe -q --fail --location --http1.1 --connect-timeout 25 --speed-limit 1024 --speed-time 90 --continue-at - --output $part $source
+    $code = $LASTEXITCODE
+    if ($code -eq 0 -and (Test-Path -LiteralPath $part) -and (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash -eq $digest) {
+      Move-Item -LiteralPath $part -Destination $zip -Force
+      return
+    }
+    $reason = "curl exit $code"
+    if ($code -eq 0) { $reason = 'Invalid SHA256' }
+    Write-Warning "$name - $reason"
+    if ($code -eq 23) { throw "curl exit 23: cannot write $part. Check free space and permissions." }
+    # Only discard the installer-owned partial file if corrupt or resume is unsupported.
+    if ($code -eq 0 -or $code -eq 33 -or $code -eq 36) {
+      if (Test-Path -LiteralPath $part -PathType Leaf) { Remove-Item -LiteralPath $part }
+    }
+    if ($attempt -lt 4) { Start-Sleep -Seconds ($attempt + 1) }
+  }
+  throw "Download failed: $name ($reason). Retry setup or save $url as $zip and run setup again."
+}
 function Install-OptimaArchive($name,$url,$digest,$dest,$testFile) {
   if (Test-Path "$dest\$testFile") { Write-Host "Using existing $dest"; return }
   if (Test-Path $dest) { throw "Existing folder needs review: $dest" }
   $zip = "$root\downloads\$name.zip"
   if (!(Test-Path $zip) -or (Get-FileHash $zip).Hash -ne $digest) {
-    curl.exe --fail --location --retry 4 --output "$zip.part" $url
-    if ($LASTEXITCODE -ne 0) { throw "Download failed: $name" }
-    if ((Get-FileHash "$zip.part").Hash -ne $digest) { throw "Invalid SHA256: $name" }
-    Move-Item "$zip.part" $zip -Force
+    Get-OptimaArchive $name $url $digest $zip
   }
   $temp = "$root\stage-$([guid]::NewGuid().ToString('N'))"
   New-Item -ItemType Directory -Path $temp | Out-Null
