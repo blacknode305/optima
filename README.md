@@ -1,4 +1,4 @@
-# Optima 0.3.56
+# Optima 0.3.57
 
 [Редактор базы](https://blacknode305.github.io/optima/db-editor/) · [Инструкция для Windows и Google Таблиц](tools/START.txt)
 

@@ -40,7 +40,11 @@ function doPost(e){
     for(const [k,v] of entries){
       const i=Number(k)-1;
       if(!Number.isInteger(i)||i<0||i>=48||String(i+1)!==k||Number(labels[i][0])!==i+1||labels[i][1]!==TITLE[i])throw Error();
-      if(typeof v!=='string'||!/^\d/.test(v)||v.length>480||/[\r\n]/.test(v))throw Error();
+      if(typeof v!=='string'||v.length>480||/[\r\n]/.test(v))throw Error();
+      const parts=v.split(' | ');
+      if(parts.length!==TITLE[i].split('|').length ||
+         !parts.some(part=>/^\d/.test(part)) ||
+         parts.some(part=>part.includes('|') || (part!=='—' && !/^\d/.test(part))))throw Error();
       values[i][0]=v;
     }
     range.setValues(values);

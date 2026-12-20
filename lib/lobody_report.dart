@@ -9,7 +9,13 @@ import 'lobody_rows.dart';
 
 class ReportSession {
   String connection = '';
-  final ids = initialIds.map((v) => v.toSet()).toList();
+  final slots = List.generate(labels.length, (i) {
+    final ids = initialIds[i];
+    if (!labels[i].contains('|')) return [ids.whereType<int>().toSet()];
+    return [
+      for (final id in ids) <int>{if (id != null) id},
+    ];
+  });
 }
 
 String reportValue(Iterable<SupplyStorageGroup> groups, Set<int> ids) {
@@ -23,6 +29,29 @@ String reportValue(Iterable<SupplyStorageGroup> groups, Set<int> ids) {
     }
   }
   return values.join(' / ');
+}
+
+String formatReportRow(
+  Iterable<SupplyStorageGroup> groups,
+  List<Set<int>> slots,
+  Map<int, String> names,
+) {
+  final parts = [
+    for (final ids in slots)
+      reportValue(
+        groups,
+        ids
+            .where(
+              (id) =>
+                  names.containsKey(id) &&
+                  (expectedProducts[id] == null ||
+                      expectedProducts[id] == names[id]),
+            )
+            .toSet(),
+      ),
+  ];
+  if (parts.every((v) => v.isEmpty)) return '';
+  return parts.map((v) => v.isEmpty ? '—' : v).join(' | ');
 }
 
 Future<void> sendReport(String config, Map<String, String> rows) async {
@@ -94,7 +123,29 @@ class _ReportState extends State<LobodyReport> {
   }
 
   Future<void> choose(int i, Map<int, String> names) async {
-    final ids = {...widget.session.ids[i]};
+    final slots = widget.session.slots[i];
+    final titles = labels[i].split('|').map((v) => v.trim()).toList();
+    final index = slots.length == 1
+        ? 0
+        : await showDialog<int>(
+            context: context,
+            builder: (ctx) => SimpleDialog(
+              title: const Text('Выберите аналог'),
+              children: [
+                for (int j = 0; j < slots.length; j++)
+                  SimpleDialogOption(
+                    onPressed: () => Navigator.pop(ctx, j),
+                    child: Text('${j + 1}. ${titles[j]}'),
+                  ),
+              ],
+            ),
+          );
+    if (index == null || !mounted) return;
+    final ids = {...slots[index]};
+    final reserved = {
+      for (int k = 0; k < slots.length; k++)
+        if (k != index) ...slots[k],
+    };
     var q = '';
     final ok = await showDialog<bool>(
       context: context,
@@ -102,11 +153,15 @@ class _ReportState extends State<LobodyReport> {
         builder: (ctx, refresh) {
           final keys =
               names.keys
-                  .where((id) => names[id]!.toLowerCase().contains(q))
+                  .where(
+                    (id) =>
+                        !reserved.contains(id) &&
+                        names[id]!.toLowerCase().contains(q),
+                  )
                   .toList()
                 ..sort((a, b) => names[a]!.compareTo(names[b]!));
           return AlertDialog(
-            title: Text(labels[i]),
+            title: Text(titles[index]),
             content: SizedBox(
               width: 440,
               height: 400,
@@ -126,6 +181,7 @@ class _ReportState extends State<LobodyReport> {
                           title: Text(names[id]!),
                           onChanged: (v) => refresh(() {
                             if (v == true) {
+                              if (slots.length > 1) ids.clear();
                               ids.add(id);
                             } else {
                               ids.remove(id);
@@ -154,7 +210,7 @@ class _ReportState extends State<LobodyReport> {
     );
     if (ok == true && mounted)
       setState(() {
-        widget.session.ids[i] = ids;
+        slots[index] = ids;
         reviewed = false;
         message = '';
       });
@@ -205,18 +261,7 @@ class _ReportState extends State<LobodyReport> {
     };
     final session = widget.session;
     final values = [
-      for (final ids in session.ids)
-        reportValue(
-          groups,
-          ids
-              .where(
-                (id) =>
-                    names.containsKey(id) &&
-                    (expectedProducts[id] == null ||
-                        expectedProducts[id] == names[id]),
-              )
-              .toSet(),
-        ),
+      for (final slots in session.slots) formatReportRow(groups, slots, names),
     ];
     final rows = {
       for (int i = 0; i < values.length; i++)
@@ -240,7 +285,7 @@ class _ReportState extends State<LobodyReport> {
                 ],
               ),
               const Text(
-                'Только «Остаток». Пустые пропускаются. Через / показаны разные остатки. Нажмите строку для выбора товаров на этот сеанс.',
+                'Только «Остаток». Пустые пропускаются. Аналоги идут по порядку через |. Прочерк означает, что данных нет. Склады разделены знаком /. Нажмите строку для выбора товаров на этот сеанс.',
               ),
               TextField(
                 controller: config,
@@ -257,7 +302,8 @@ class _ReportState extends State<LobodyReport> {
                 physics: const NeverScrollableScrollPhysics(),
                 itemCount: labels.length,
                 itemBuilder: (_, i) {
-                  final ids = session.ids[i];
+                  final slots = session.slots[i];
+                  final titles = labels[i].split("|");
                   return ListTile(
                     contentPadding: EdgeInsets.zero,
                     leading: Checkbox(
@@ -275,19 +321,23 @@ class _ReportState extends State<LobodyReport> {
                     title: Text('${i + 1}. ${labels[i]}'),
                     subtitle: Text(
                       [
-                        if (ids.isEmpty) 'Выберите товар',
-                        for (final id in ids)
-                          if (!names.containsKey(id) ||
-                              expectedProducts[id] != null &&
-                                  names[id] != expectedProducts[id])
-                            'Артикул $id изменился — пропущен'
-                          else ...[
-                            names[id]!,
-                            for (final g in groups)
-                              if (g.productIds.contains(id) &&
-                                  g.stock[id]?.quantity != null)
-                                '${g.name}: ${g.stock[id]!.quantity} ${g.stock[id]!.unit}',
-                          ],
+                        if (values[i].isNotEmpty) 'Остаток: ${values[i]}',
+                        for (int j = 0; j < slots.length; j++) ...[
+                          if (slots.length > 1) '${j + 1}. ${titles[j].trim()}',
+                          if (slots[j].isEmpty) 'Выберите товар',
+                          for (final id in slots[j])
+                            if (!names.containsKey(id) ||
+                                expectedProducts[id] != null &&
+                                    names[id] != expectedProducts[id])
+                              'Артикул $id изменился — пропущен'
+                            else ...[
+                              names[id]!,
+                              for (final g in groups)
+                                if (g.productIds.contains(id) &&
+                                    g.stock[id]?.quantity != null)
+                                  '${g.name}: ${g.stock[id]!.quantity} ${g.stock[id]!.unit}',
+                            ],
+                        ],
                         if (values[i].isEmpty) 'Нет данных для отправки',
                       ].join('\n'),
                     ),
