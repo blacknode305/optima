@@ -82,6 +82,11 @@ body.resizing-panes,body.resizing-panes *{cursor:col-resize!important;user-selec
 .main-area{padding:11px 12px 8px;gap:7px}
 .heading{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
 .heading p{margin-top:2px;color:var(--muted);font-size:11px}
+.plan-table .plan-group td{background:var(--raised);border-top:1px solid var(--line);padding:8px}
+.plan-group .btn{margin-left:auto}
+.plan-table .row-link{text-align:left;white-space:normal;overflow-wrap:anywhere}
+.plan-table td{vertical-align:top}
+.plan-table td>div{min-height:21px}
 .filters{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
 .filters input[type=search]{min-width:112px;flex:1}
 .filters select{min-width:90px;max-width:min(100%,185px)}
@@ -139,6 +144,13 @@ legend{padding:0 5px;font-weight:600}
 .order-grid .cell-title{padding-top:4px}
 .order-grid input,.order-grid select{width:100%}
 .order-lines{display:grid;gap:4px}
+.sort-card{grid-template-columns:30px minmax(0,1fr) 56px 28px 28px;align-items:center;overflow-wrap:anywhere}
+.sort-card .grip{touch-action:none;user-select:none;cursor:grab;font-size:21px;padding:0;color:var(--label)}
+.sort-ghost{position:fixed;pointer-events:none;z-index:10;box-shadow:0 5px 16px var(--shadow);border-color:var(--accent)}
+.sort-source{opacity:.3}
+.moving{cursor:grabbing;user-select:none}
+.insert-before{box-shadow:0 -3px var(--accent)}
+.insert-after{box-shadow:0 3px var(--accent)}
 .order-line{border:1px solid var(--line);border-radius:6px;padding:4px}
 .order-line p{margin-top:2px}
 .audit{display:grid;gap:3px;padding-left:17px}
@@ -494,9 +506,13 @@ class Database {
       .flatMap(row=>suppliers.filter(supplier=>this.canOrder(row,supplier.id,branchId))
         .map(supplier=>({product:row,supplier})));
   }
-  dueToday(product,branchId,supplierId = null) {
-    const suppliers = supplierId == null ? this.suppliers : this.suppliers.filter(row => row.id === supplierId);
-    return suppliers.some(row => this.canOrder(product,row.id,branchId) && items(row.schedules?.[branchId]?.orderDays).includes(weekday()));
+  matchesSchedule(product,branchId,f) {
+    if(!f.orderDay&&!f.deliveryDay)return true;
+    return branchId!=null&&product.supplierIds.some(id=>{
+      if(f.supplier&&id!==Number(f.supplier)||!this.canOrder(product,id,branchId))return false;
+      const schedule=supplierBy(id)?.schedules?.[branchId];
+      return scheduleMatchesWeek(schedule,f.orderDay,f.deliveryDay);
+    });
   }
   productsForOrder(supplierId,branchId) {
     const supplier = this.suppliers.find(row => row.id === supplierId);
@@ -1059,7 +1075,8 @@ const productBy = id => db().products.find(row => row.id === id);
 const groupBy = id => db().groups.find(row => row.id === id);
 const supplierBy = id => db().suppliers.find(row => row.id === id);
 const branchBy = id => db().branches.find(row => row.id === id);
-const filters = () => state.filters[state.section] ??= {};
+state.orderView='compose';
+const filters = () => state.filters[state.section==='orders'?'orders-'+state.orderView:state.section] ??= {};
 const sortNames = rows => [...rows].sort(byName);
 const opts = rows => sortNames(rows).map(row => [row.id,row.name]);
 const label = (rows,id) => nameBy(rows,id);
@@ -1185,6 +1202,7 @@ function daysCheck(days) {
 }
 function go(section,id=null) {
   if(!db())return;
+  if(section==='orders'&&id!=null)state.orderView='history';
   if(section!==state.section){ state.section=section;state.selected.clear(); }
   if(section==='declarations'&&id!=null) {
     const row=db().catalog.declarations.find(document=>document.id===id);
@@ -1194,7 +1212,7 @@ function go(section,id=null) {
 }
 function setDocument(doc,name,{recovery=null}={}) {
   const next=new Database(doc), errors=validate(next);
-  state.db=next;state.file=name;state.section='products';state.focus=null;state.filters={};state.sorts={};
+  state.db=next;state.orderView='compose';state.file=name;state.section='products';state.focus=null;state.filters={};state.sorts={};
   state.selected.clear();state.undo.length=0;state.redo.length=0;
   state.orderDrafts.clear();
   state.baseline=recovery?.dirty?null:next.snapshot();
@@ -1528,8 +1546,98 @@ function orderMatchesWeek(row,f){
     (!f.deliveryDay||weekday(new Date(row.expectedDay+'T12:00:00'))===Number(f.deliveryDay));
 }
 function scheduleMatchesWeek(schedule,orderDay,deliveryDay){
-  return (!orderDay||items(schedule?.orderDays).includes(Number(orderDay)))&&
-    (!deliveryDay||items(schedule?.deliveryDays??schedule?.days).includes(Number(deliveryDay)));
+  const matches=(value,days)=>!value||(value==='none'?!items(days).length:items(days).includes(Number(value)));
+  return matches(orderDay,schedule?.orderDays)&&matches(deliveryDay,schedule?.deliveryDays??schedule?.days);
+}
+function supplierMatchesWeek(supplier,f){
+  const schedules=supplier.schedules??{};
+  const matches=s=>scheduleMatchesWeek(s,f.orderDay,f.deliveryDay);
+  if(f.branch){
+    const schedule=schedules[f.branch];
+    return schedule?matches(schedule):(f.orderDay==='none'||f.deliveryDay==='none')&&matches(null);
+  }
+  const rows=Object.values(schedules);
+  return rows.length?rows.some(matches):matches(null);
+}
+const composing=()=>state.section==='orders'&&state.orderView==='compose';
+function switchOrders(view){
+  state.orderView=view;state.focus=null;state.selected.clear();paint();
+  $('table').scrollTop=0;
+}
+function orderPlan(f){
+  const today=dayKey(new Date());
+  const submitted=new Set(db().orders.filter(o=>dayKey(new Date(o.confirmedAt))===today).map(o=>o.branchId+':'+o.supplierId));
+  const stores=new Map(),result=[];
+  for(const group of db().groups){
+    if(group.branchId==null)continue;
+    for(const id of group.productIds){
+      const key=group.branchId+':'+id;
+      if(!stores.has(key))stores.set(key,[]);
+      stores.get(key).push(group);
+    }
+  }
+  const branches=sortNames(db().branches).filter(b=>!f.branch||b.id===Number(f.branch));
+  for(const supplier of sortNames(db().suppliers)){
+    if(f.supplier&&supplier.id!==Number(f.supplier)||!norm(supplier.name).includes(norm(f.query)))continue;
+    for(const branch of branches){
+      const schedule=supplier.schedules?.[branch.id];
+      if(!schedule&&Object.keys(supplier.schedules??{}).length)continue;
+      if(!scheduleMatchesWeek(schedule,f.orderDay,f.deliveryDay))continue;
+      const products=db().productsForOrder(supplier.id,branch.id);
+      const lines=[];
+      for(const product of products){
+        if(!norm(product.name).includes(norm(f.product)))continue;
+        const groups=stores.get(branch.id+':'+product.id)??[];
+        const assigned=groups.filter(g=>!g.isUnassigned);
+        const missing=!assigned.length||groups.some(g=>g.isUnassigned);
+        if(f.placement==='missing'&&!missing||f.placement==='multiple'&&assigned.length<2)continue;
+        lines.push({product,groups,missing});
+      }
+      if(lines.length)result.push({supplier,branch,schedule,lines,total:products.length,
+        sent:submitted.has(branch.id+':'+supplier.id)});
+    }
+    if(!f.branch&&!f.orderDay&&!f.deliveryDay&&!f.product&&!f.placement&&!db().products.some(p=>p.supplierIds.includes(supplier.id)))
+      result.push({supplier,branch:null,lines:[],total:0});
+  }
+  return result;
+}
+function paintOrderPlan(){
+  const plan=orderPlan(filters()),body=el('tbody');
+  const days=values=>items(values).map(i=>WEEK[i-1]).join(', ')||'—';
+  let count=0,missing=0;
+  for(const {supplier,branch,schedule,lines,total,sent} of plan){
+    if(!branch){
+      body.append(el('tr',{},el('td',{colSpan:3},el('strong',{},supplier.name),' · Нет привязанных товаров')));
+      continue;
+    }
+    body.append(el('tr',{cls:'plan-group'},el('td',{colSpan:3},
+      el('div',{cls:'inline'},el('strong',{},supplier.name+' · '+branch.name),
+        badge(sent?'Сегодня оформлена':'Сегодня не оформлена',sent?'good':''),
+        btn('Порядок',()=>supplierOrder(supplier),'small'),btn('Составить заявку',()=>editOrder(newSupplierOrder(branch,supplier)),'small')),
+      muted('Заявка '+days(schedule?.orderDays)+'   ·   Поставка '+days(schedule?.deliveryDays??schedule?.days)+
+          '   ·   Позиций '+(lines.length===total?total:lines.length+' из '+total)+(schedule?.note?'   ·   '+schedule.note:'')))));
+    for(const {product,groups,missing:problem} of lines){
+      count++;if(problem)missing++;
+      const locations=groups.length?groups:[null];
+      locations.forEach((group,index)=>{
+        const stock=group?.stock[product.id];
+        body.append(el('tr',{'data-product':product.id,'data-branch':branch.id},
+          index===0?el('td',{rowSpan:locations.length},
+            btn(product.name,()=>editProduct(product),'row-link',{title:'Открыть карточку товара и размещение'}),
+            el('small',{cls:'cell-detail'},product.unit)):null,
+          el('td',{},!group||group.isUnassigned?badge('Без склада','warn'):group.name),
+          el('td',{},group?btn(stock?.quantity==null?'Не внесён':quantityText(stock.quantity)+' '+stock.unit,
+            ()=>editStock([{product,group,stock}]),'row-link',{title:group.name+' · '+stamp(stock?.updatedAt)}):'—')));
+      });
+    }
+  }
+  const top=$('table').scrollTop;
+  $('table').replaceChildren(plan.length?el('table',{cls:'plan-table'},el('thead',{},el('tr',{},
+    ['Товар','Склады филиала','Остаток'].map(name=>el('th',{},name)))),body):
+    el('p',{cls:'empty'},'По выбранному графику нет позиций. Измените дни или филиал.'));
+  $('table').scrollTop=top;
+  $('footer').replaceChildren(el('span',{},'Поставщиков '+new Set(plan.map(r=>r.supplier.id)).size+' · Позиций '+count),
+    badge('Без склада '+missing,missing?'warn':'good'));
 }
 function visibleRows() {
   const f=filters(),query=norm(f.query),branch=Number(f.branch)||null,supplier=Number(f.supplier)||null,warehouse=Number(f.warehouse)||null;
@@ -1538,21 +1646,20 @@ function visibleRows() {
     switch(state.section){
       case 'products':return match(row.name,row.manufacturer,row.unit,row.id,row.analogGroup)&&(!branch||row.branchIds.includes(branch))&&
         (!supplier||row.supplierIds.includes(supplier))&&(!warehouse||groupBy(warehouse)?.productIds.includes(row.id))&&
-        (!f.today||(branch?[branch]:row.branchIds).some(id=>db().dueToday(row,id,supplier)))&&
+        ((!f.orderDay&&!f.deliveryDay)||(warehouse?[groupBy(warehouse)?.branchId]:branch?[branch]:row.branchIds).some(id=>db().matchesSchedule(row,id,f)))&&
         (!f.missing||({incomplete:!row.supplierIds.length||missingWarehouse(row),supplier:!row.supplierIds.length,
           branch:!row.branchIds.length,warehouse:missingWarehouse(row),price:!row.supplierIds.length||
             row.supplierIds.some(id=>!db().price(row.id,id))})[f.missing]);
-      case 'suppliers':return match(row.name,row.contactName,row.phone)&&(!branch||row.schedules?.[branch])&&
-        (!f.today||Object.entries(row.schedules??{}).some(([id,schedule])=>(!branch||Number(id)===branch)&&items(schedule.orderDays).includes(weekday())));
+      case 'suppliers':return match(row.name,row.contactName,row.phone)&&supplierMatchesWeek(row,f);
       case 'branches':return match(row.name,row.address,row.city,row.contact,row.phone);
       case 'warehouses':return match(row.name,groupName(row.branchId))&&(!branch||row.branchId===branch)&&
-        (!f.today||row.productIds.some(id=>productBy(id)&&db().dueToday(productBy(id),row.branchId)));
+        ((!f.orderDay&&!f.deliveryDay)||row.productIds.some(id=>productBy(id)&&db().matchesSchedule(productBy(id),row.branchId,f)));
       case 'stock':return match(row.product.name,row.group.name,row.product.manufacturer)&&(!branch||row.group.branchId===branch)&&
         (!warehouse||row.group.id===warehouse)&&(!supplier||(row.group.branchId==null?row.product.supplierIds.includes(supplier):
-          db().canOrder(row.product,supplier,row.group.branchId)))&&(!f.today||db().dueToday(row.product,row.group.branchId,supplier))&&
+          db().canOrder(row.product,supplier,row.group.branchId)))&&db().matchesSchedule(row.product,row.group.branchId,f)&&
         (!f.missing||(f.missing==='empty'?row.stock?.quantity==null:row.stock?.quantity!=null&&
           (row.stock.updatedAt==null||dayKey(new Date(row.stock.updatedAt))!==dayKey(new Date()))));
-      case 'orders':return match(row.supplierName,row.branchName,row.expectedDay,row.lines.map(line=>line.name))&&
+      case 'orders':return (state.orderView!=='expected'||row.receivedAt==null)&&match(row.supplierName,row.branchName,row.expectedDay,row.lines.map(line=>line.name))&&
         (!branch||row.branchId===branch)&&(!supplier||row.supplierId===supplier)&&
         orderMatchesWeek(row,f)&&(!f.status||(f.status==='received'?row.receivedAt!=null:row.receivedAt==null));
       case 'declarations':return ((f.documentType??'eaeu')==='all'||documentType(row)===(f.documentType??'eaeu')) &&
@@ -1623,19 +1730,20 @@ function sortHeader(section,title,column,sort) {
 function paintFilters() {
   const f=filters(),section=state.section;
   const search=input(f.query??'',{type:'search',id:'search','aria-label':'Поиск в разделе',
-    placeholder:section==='declarations'?'Номер документа, внутренний номер или товар':'Поиск в разделе'});
-  search.oninput=()=>{f.query=search.value;paintTable();};
+    placeholder:composing()?'Поиск поставщика':section==='declarations'?'Номер документа, внутренний номер или товар':'Поиск в разделе'});
+  const refresh=()=>{
+    if(state.focus!=null&&!visibleRows().some(r=>r.id===state.focus)){
+      state.focus=null;paintInspector();
+    }
+    paintTable();if(state.focus!=null)paintInspector();$('table').scrollTop=0;
+  };
+  search.oninput=()=>{f.query=search.value;refresh();};
   const pick=(title,key,choices,ariaLabel=title)=>{
     const node=select([['',title],...choices],f[key]??'',{id:'filter-'+key,'aria-label':ariaLabel});
     node.onchange=()=>{
       f[key]=node.value;
       if(key==='branch')fillWarehouseFilter();
-      if((section==='orders'||key==='branch'||key==='warehouse')&&state.focus!=null&&
-        !visibleRows().some(row=>row.id===state.focus)) {
-        state.focus=null;
-        paintInspector();
-      }
-      paintTable();
+      refresh();
     };
     return node;
   };
@@ -1652,10 +1760,14 @@ function paintFilters() {
   fillWarehouseFilter();
   const date=input(f.deadlineBefore??'',{type:'date',id:'document-deadline','aria-label':'Истекает не позже'});
   date.onchange=()=>{f.deadlineBefore=date.value;paintTable();};
-  const tick=el('input',{type:'checkbox',id:'filter-today',checked:!!f.today,onchange:event=>{
-    f.today=event.target.checked;paintTable();paintInspector();
-  }});
-  const dayFilter=(title,key)=>el('label',{cls:'inline'},title,pick('Все дни',key,orderWeekOptions,title));
+  const days=section==='suppliers'?[['none','Нет графика'],...orderWeekOptions]:orderWeekOptions;
+  const dayFilter=(title,key)=>el('label',{cls:'inline'},title,pick('Все дни',key,days,title));
+  const setDays=(order,delivery)=>{
+    f.orderDay=order;f.deliveryDay=delivery;
+    $('filter-orderDay').value=order;$('filter-deliveryDay').value=delivery;refresh();
+  };
+  const product=input(f.product??'',{type:'search',id:'plan-product',placeholder:'Поиск товара','aria-label':'Поиск товара'});
+  product.oninput=()=>{f.product=product.value;refresh();};
   $('filters').replaceChildren(search,
     ...(['products','suppliers','warehouses','stock','orders'].includes(section)?[pick('Все филиалы','branch',opts(db().branches))]:[]),
     ...(['products','stock','orders','declarations'].includes(section)?[pick('Все поставщики','supplier',opts(db().suppliers))]:[]),
@@ -1663,16 +1775,21 @@ function paintFilters() {
     ...(section==='products'?[pick('Заполненность','missing',[
       ['incomplete','Незаполненные'],['supplier','Без поставщика'],['branch','Без филиала'],['warehouse','Без склада'],['price','Без цены']])]:[]),
     ...(section==='stock'?[pick('Все остатки','missing',[['empty','Не внесены'],['older','Внесены раньше сегодня']])]:[]),
-    ...(section==='orders'?[pick('Все статусы','status',[['expected','Ожидаются'],['received','Получены']]),
+    ...(section==='orders'&&state.orderView==='history'?[pick('Все статусы','status',[['expected','Ожидаются'],['received','Получены']])]:[]),
+    ...(['orders','suppliers','products','warehouses','stock'].includes(section)?[
       dayFilter('День заявки','orderDay'),dayFilter('День поставки','deliveryDay'),
-      btn('Сбросить дни',()=>{f.orderDay=f.deliveryDay='';$('filter-orderDay').value=$('filter-deliveryDay').value='';paintTable();},'small')]:[]),
+      btn('Заявки на сегодня',()=>setDays(String(weekday()),''),'small'),
+      btn('Сбросить дни',()=>setDays('',''),'small')]:[]),
+    ...(composing()?[product,pick('Все размещения','placement',[['missing','Без склада'],['multiple','Несколько складов']])]:[]),
     ...(section==='declarations'?[pick(documentTerms[0][1],'term',documentTerms.slice(1)),
-      el('label',{cls:'inline document-date-filter'},'Истекает не позже',date)]:[]),
-    ...(['products','suppliers','warehouses','stock'].includes(section)?[el('label',{cls:'toggle'},tick,'Заявки на сегодня')]:[]));
+      el('label',{cls:'inline document-date-filter'},'Истекает не позже',date)]:[]));
 }
 function paintTable() {
+  $('bulk').hidden=composing();
+  if(composing())return paintOrderPlan();
   const section=state.section,selected=state.selected,sort=state.sorts[section];
   const entries=visibleRows().map(row=>({row,cells:rowCells(section,row)}));
+  if(section==='orders'&&state.orderView==='expected'&&!sort)entries.sort((a,b)=>a.row.expectedDay.localeCompare(b.row.expectedDay));
   if(sort){
     for(const entry of entries)entry.key=sortValue(section,entry.row,entry.cells,sort.column);
     entries.sort((a,b)=>compareSortKeys(a.key,b.key,sort.direction));
@@ -1763,10 +1880,16 @@ function paint() {
   $('section-actions').replaceChildren(
     ...(section==='products'?[btn('Группы аналогов',()=>showAnalogGroups()),btn('Вставить из Excel',pasteProducts)]:[]),
     ...(section==='declarations'?[btn('Импорт документов',()=>$('documents-file').click())]:[]),
-    ...(createLabels[section]?[btn(section==='declarations'&&(filters().documentType??'eaeu')!=='eaeu'?'Новый документ':createLabels[section],
+    ...(createLabels[section]&&!composing()?[btn(section==='declarations'&&(filters().documentType??'eaeu')!=='eaeu'?'Новый документ':createLabels[section],
       ()=>editRecord(section,null),'main')]:[]));
   const documentTabs=$('document-tabs');
-  documentTabs.hidden=section!=='declarations';
+  documentTabs.hidden=!['orders','declarations'].includes(section);
+  documentTabs.setAttribute('aria-label',section==='orders'?'Разделы заявок':'Виды документов');
+  if(section==='orders'){
+    $('section-info').textContent=composing()?'График поставщиков и размещение товаров по складам':'Дни создания и плановой поставки';
+    documentTabs.replaceChildren(...[['compose','Новая заявка'],['expected','Ожидаемые поставки'],['history','История']].map(([key,title])=>
+      btn(title,()=>switchOrders(key),state.orderView===key?'soft small':'small',{'aria-pressed':String(state.orderView===key),'data-order-view':key})));
+  }
   if(section==='declarations') {
     const types=[['all','Все виды'],...Object.entries(DOCUMENT_TYPES).map(([key,[title]])=>[key,title])];
     documentTabs.replaceChildren(...types.map(([type,title])=>btn(title,()=>{
@@ -1778,7 +1901,7 @@ function paint() {
   paintFilters();paintTable();paintInspector();
 }
 function paintInspector() {
-  const section=state.section,row=rowsFor(section).find(item=>item.id===state.focus);
+  const section=state.section,row=composing()?null:rowsFor(section).find(item=>item.id===state.focus);
   $('inspector').hidden=!row;
   $('details-divider').hidden=!row;
   $('workspace').classList.toggle('with-inspector',!!row);
@@ -1817,7 +1940,7 @@ function moveRecord(section,row,step) {
 'use strict';
 function editRecord(section,row) {
   const handlers={products:editProduct,suppliers:editSupplier,branches:editBranch,warehouses:editWarehouse,
-    stock:item=>editStock([item]),orders:item=>item?editOrder(item):chooseOrder(),roles:item=>editRole(item?db().directory.find(x=>x.id===item.id):null),
+    stock:item=>editStock([item]),orders:item=>item?editOrder(item):switchOrders('compose'),roles:item=>editRole(item?db().directory.find(x=>x.id===item.id):null),
     declarations:editDeclaration,chats:editChat};
   return handlers[section](row);
 }
@@ -2068,21 +2191,66 @@ function editStock(rows) {
   }));
 }
 function reorderProducts(title,ids,write) {
-  const order=[...ids],list=el('div',{cls:'order-lines'});
+  const order=[...ids],list=el('div',{cls:'order-lines'}),scroll=$('dialog-body');
   function display(){
     list.replaceChildren(...order.map((id,index)=>{
+      const name=productBy(id)?.name??'Удалённый товар';
       const pos=input(index+1,{type:'number',min:1,max:order.length,'aria-label':'Позиция'});
       function move(target){
         if(!Number.isInteger(target)||target<0||target>=order.length||target===index){pos.value=index+1;return;}
         order.splice(target,0,order.splice(index,1)[0]);display();
+        list.children[target].scrollIntoView({block:'nearest'});
       }
       pos.onchange=()=>move(Number(pos.value)-1);
-      return el('div',{cls:'row-card'},el('div',{cls:'inline'},productBy(id)?.name??'Удалённый товар',el('span',{cls:'spacer'}),
-        el('div',{style:'width:64px'},pos),btn('↑',()=>move(index-1),'small',{disabled:index===0}),
-        btn('↓',()=>move(index+1),'small',{disabled:index===order.length-1})));
+      const grip=btn('⠿',()=>{},'grip',{'aria-label':'Переместить '+name,title:'Перетащите вверх или вниз'});
+      const card=el('div',{cls:'row-card sort-card'},grip,el('span',{},name),pos,
+        btn('↑',()=>move(index-1),'small',{disabled:index===0}),btn('↓',()=>move(index+1),'small',{disabled:index===order.length-1}));
+      grip.onpointerdown=e=>{
+        if(e.button!==0||!e.isPrimary||list.classList.contains('moving'))return;
+        e.preventDefault();
+        const pointer=e.pointerId;
+        grip.setPointerCapture(pointer);
+        const box=card.getBoundingClientRect(),offset=e.clientY-box.top;
+        const ghost=card.cloneNode(true);
+        ghost.classList.add('sort-ghost');
+        ghost.style.width=box.width+'px';ghost.style.left=box.left+'px';
+        ghost.setAttribute('aria-hidden','true');
+        const dlg=$('dialog');
+        dlg.append(ghost);card.classList.add('sort-source');list.classList.add('moving');
+        let y=e.clientY,frame,ended=false,target=index;
+        const cards=Array.from(list.children);
+        function draw(){
+          const viewport=scroll.getBoundingClientRect();
+          const step=y<viewport.top+32?-10:y>viewport.bottom-32?10:0;
+          if(step)scroll.scrollTop+=step;
+          ghost.style.top=Math.max(viewport.top,Math.min(y-offset,viewport.bottom-box.height))+'px';
+          const other=cards.filter(c=>c!==card);
+          target=other.filter(c=>{const r=c.getBoundingClientRect();return y>r.top+r.height/2;}).length;
+          cards.forEach(c=>c.classList.remove('insert-before','insert-after'));
+          if(target!==index)cards[target].classList.add(target<index?'insert-before':'insert-after');
+        }
+        function tick(){if(ended)return;draw();frame=requestAnimationFrame(tick);}
+        function finish(save){
+          if(ended)return;
+          ended=true;cancelAnimationFrame(frame);
+          dlg.removeEventListener('close',cancel);
+          grip.onpointermove=grip.onpointerup=grip.onpointercancel=grip.onlostpointercapture=null;
+          if(grip.hasPointerCapture(pointer))grip.releasePointerCapture(pointer);
+          ghost.remove();list.classList.remove('moving');
+          cards.forEach(c=>c.classList.remove('sort-source','insert-before','insert-after'));
+          if(save&&target!==index)move(target);
+        }
+        const cancel=()=>finish(false);
+        dlg.addEventListener('close',cancel);
+        grip.onpointermove=ev=>{if(ev.pointerId===pointer)y=ev.clientY;};
+        grip.onpointerup=ev=>{if(ev.pointerId===pointer){y=ev.clientY;draw();finish(true);}};
+        grip.onpointercancel=grip.onlostpointercapture=cancel;
+        tick();
+      };
+      return card;
     }));
   }
-  display();dialog(title,list,()=>act('Порядок сохранён',()=>write(order)));
+  display();dialog(title,list,()=>act('Порядок сохранён',()=>write(order)),{note:'Перетащите строку за ⠿ или измените номер позиции.'});
 }
 function supplierOrder(supplier) {
   const rank=new Map(items(supplier.orderProductIds).map((id,i)=>[id,i]));
@@ -2257,7 +2425,7 @@ function placement(ids,origin,move=false) {
   },{submit:move?'Переместить':'Закрепить'});
 }
 function warehouseProductsInScope(group) {
-  return sortNames(db().products).filter(row=>!filters().today||db().dueToday(row,group.branchId));
+  return sortNames(db().products).filter(row=>db().matchesSchedule(row,group.branchId,filters()));
 }
 function placementPicker(group,move=false) {
   const products=warehouseProductsInScope(group).filter(row=>group.productIds.includes(row.id));
@@ -2658,31 +2826,6 @@ function newSupplierOrder(branch,supplier){
   return {branchId:branch.id,branchName:branch.name,supplierId:supplier.id,supplierName:supplier.name,
     confirmedAt:date.getTime(),expectedDay:nextDelivery(date,days),hasDeliverySchedule:!!days.length,lines:[]};
 }
-function chooseOrder(){
-  const branch=select([['','Выбери филиал'],...opts(db().branches)],filters().branch??'',{id:'order-branch'});
-  const supplier=select([['','Выбери поставщика']], '', {id:'order-supplier'});
-  const scheduleDay=key=>select([['','Все дни'],...orderWeekOptions],'',{id:'schedule-'+key});
-  const orderDay=scheduleDay('orderDay'),deliveryDay=scheduleDay('deliveryDay');
-  function available(){
-    const id=pickedId(branch),selected=pickedId(supplier);
-    const rows=sortNames(db().suppliers).filter(row=>id!=null&&
-      (!Object.keys(row.schedules??{}).length||Object.hasOwn(row.schedules,id))&&
-      scheduleMatchesWeek(row.schedules?.[id],orderDay.value,deliveryDay.value)&&db().productsForOrder(row.id,id).length);
-    supplier.replaceChildren(el('option',{value:''},id==null?'Сначала выбери филиал':rows.length?'Выбери поставщика':'Нет подходящих поставщиков'),
-      ...rows.map(row=>el('option',{value:row.id},row.name)));
-    supplier.value=rows.some(row=>row.id===selected)?selected:'';
-  }
-  branch.onchange=orderDay.onchange=deliveryDay.onchange=available;available();
-  dialog('Новая заявка',[field('Филиал',branch),
-    pair(field('День заявки',orderDay),field('День поставки',deliveryDay)),
-    muted('Дни отбирают поставщиков по графику филиала. Дату поставки можно изменить в заявке.'),
-    field('Поставщик',supplier)],()=>{
-    const branchRow=branchBy(pickedId(branch)),supplierRow=supplierBy(pickedId(supplier));
-    requireValue(branchRow&&supplierRow,'Выбери филиал и поставщика с доступными товарами.');
-    editOrder(newSupplierOrder(branchRow,supplierRow));
-    return false;
-  },{submit:'Открыть товары'});
-}
 function editOrder(row,receive=false,initialProduct=null){
   const existing=new Map(row.lines.map(line=>[line.productId,line]));
   const due=db().productsForOrder(row.supplierId,row.branchId);
@@ -2871,7 +3014,7 @@ function editOrder(row,receive=false,initialProduct=null){
       db().replaceOrderLines(row,lines,postings,receive);
       row.expectedDay=date.value;
       if(!row.id){row.id=db().id();db().orders.push(row);}
-      state.focus=row.id;
+      state.focus=composing()?null:row.id;
     });
     if(draftKey)state.orderDrafts.delete(draftKey);
   },{wide:true,submit:receive?'Зачислить на склад':'Сохранить заявку'});
@@ -3206,7 +3349,8 @@ function details(section,row){
       const products=sortNames(db().products.filter(product=>product.supplierIds.includes(row.id)));
       return [
         fact('Контакт',row.contactName||'—'),fact('Телефон',row.phone||'—'),fact('WhatsApp',row.whatsapp||'—'),
-        ...Object.entries(row.schedules??{}).map(([id,schedule])=>pane(groupName(Number(id)),
+        ...Object.entries(row.schedules??{}).filter(([id,schedule])=>(!filters().branch||String(filters().branch)===id)&&
+          scheduleMatchesWeek(schedule,filters().orderDay,filters().deliveryDay)).map(([id,schedule])=>pane(groupName(Number(id)),
           fact('Дни заявки',items(schedule.orderDays).map(day=>WEEK[day-1]).join(', ')||'—'),
           fact('Дни поставки',items(schedule.deliveryDays??schedule.days).map(day=>WEEK[day-1]).join(', ')||'—'),
           schedule.note?muted(schedule.note):null)),
@@ -3222,7 +3366,7 @@ function details(section,row){
       btn('Открыть товары филиала',()=>{state.filters.products={branch:String(row.id)};go('products');},'small'),
     ];
     case 'warehouses':{
-      const products=row.productIds.map(productBy).filter(Boolean).filter(product=>!filters().today||db().dueToday(product,row.branchId));
+      const products=row.productIds.map(productBy).filter(Boolean).filter(product=>db().matchesSchedule(product,row.branchId,filters()));
       const address=db().catalog.warehouses.find(item=>item.branchId===row.branchId&&norm(item.name)===norm(row.name));
       return [
         fact('Филиал',groupName(row.branchId)),address?fact('Место / адрес',address.location):null,
