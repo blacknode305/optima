@@ -19,6 +19,155 @@ String formatSupplyDateTime(BuildContext context, DateTime date) {
   return '${locale.formatCompactDate(local)} · $time';
 }
 
+Future<void> editStorageQuantity(
+  BuildContext context,
+  OptimaStore store,
+  Role actor,
+  SupplyStorageGroup group,
+  SupplyProduct product,
+) async {
+  final stock =
+      group.stock[product.id] ??
+      SupplyStorageStock(
+        quantity: null,
+        unit: product.unit.isEmpty ? 'шт' : product.unit,
+      );
+  final draft = await showDialog<_StorageStockDraft>(
+    context: context,
+    builder: (_) => _StorageStockDialog(
+      product: product,
+      group: group,
+      stock: stock,
+      language: store.language,
+    ),
+  );
+  if (draft == null || !context.mounted) return;
+  await store.saveSupplyStorageStock(
+    actor,
+    groupId: group.id,
+    productId: product.id,
+    quantity: draft.quantity,
+    unit: draft.unit,
+  );
+}
+
+class _StorageStockDraft {
+  const _StorageStockDraft(this.quantity, this.unit);
+  final num? quantity;
+  final String unit;
+}
+
+class _StorageStockDialog extends StatefulWidget {
+  const _StorageStockDialog({
+    required this.product,
+    required this.group,
+    required this.stock,
+    required this.language,
+  });
+
+  final SupplyProduct product;
+  final SupplyStorageGroup group;
+  final SupplyStorageStock stock;
+  final String language;
+
+  @override
+  State<_StorageStockDialog> createState() => _StorageStockDialogState();
+}
+
+class _StorageStockDialogState extends State<_StorageStockDialog> {
+  final form = GlobalKey<FormState>();
+  late final quantity = TextEditingController(
+    text: widget.stock.quantity == null
+        ? ''
+        : widget.stock.quantity.toString().replaceAll('.', ','),
+  );
+  late final unit = TextEditingController(text: widget.stock.unit);
+
+  String t(String key) => translate(widget.language, key);
+
+  @override
+  void dispose() {
+    quantity.dispose();
+    unit.dispose();
+    super.dispose();
+  }
+
+  void submit() {
+    if (!form.currentState!.validate()) return;
+    final raw = quantity.text.trim();
+    final parsed = raw.isEmpty ? null : num.parse(raw.replaceAll(',', '.'));
+    Navigator.pop(context, _StorageStockDraft(parsed, unit.text.trim()));
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    contentPadding: const EdgeInsets.all(22),
+    title: Text('${widget.product.name} · ${widget.group.name}'),
+    scrollable: true,
+    content: SizedBox(
+      width: 500,
+      child: Form(
+        key: form,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 8, bottom: 28),
+              child: TextFormField(
+                controller: quantity,
+                autofocus: true,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                decoration: InputDecoration(
+                  labelText: t('stockQuantity'),
+                  helperText: t('stockNotCounted'),
+                ),
+                validator: (value) {
+                  final raw = value?.trim() ?? '';
+                  if (raw.isEmpty) return null;
+                  final parsed = num.tryParse(raw.replaceAll(',', '.'));
+                  if (parsed == null ||
+                      !parsed.isFinite ||
+                      parsed < 0 ||
+                      parsed > 1e12) {
+                    return t('invalidStockQuantity');
+                  }
+                  return null;
+                },
+              ),
+            ),
+            TextFormField(
+              controller: unit,
+              maxLength: 24,
+              decoration: InputDecoration(
+                labelText: t('catalogUnit'),
+                counterText: '',
+              ),
+              validator: (value) => value?.trim().isNotEmpty == true
+                  ? null
+                  : t('catalogRequired'),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              widget.stock.updatedAt == null
+                  ? t('stockDateOnSave')
+                  : '${t('stockUpdatedAt')}: ${formatSupplyDateTime(context, widget.stock.updatedAt!)}',
+            ),
+          ],
+        ),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: Text(t('cancel')),
+      ),
+      FilledButton(onPressed: submit, child: Text(t('save'))),
+    ],
+  );
+}
+
 class SupplyOrdersPage extends StatefulWidget {
   const SupplyOrdersPage({
     required this.store,
@@ -589,6 +738,7 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
                               ),
                               if (current != null)
                                 ..._branchOrder(
+                                  context,
                                   supplier,
                                   current,
                                   supplierProducts,
@@ -647,6 +797,7 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
   }
 
   List<Widget> _branchOrder(
+    BuildContext orderContext,
     SupplySupplier supplier,
     SupplyBranch branch,
     List<SupplyProduct> supplierProducts,
@@ -770,6 +921,14 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
                             ?.id,
                     ),
                     stock[product.id] ?? const {},
+                    editStock: () async {
+                      await _run(
+                        () => _editOrderStock(orderContext, branch.id, product),
+                      );
+                      if (mounted && orderContext.mounted) {
+                        update(() => stockByBranch.remove(branch.id));
+                      }
+                    },
                     update: update,
                     enabled: !submitting,
                     analogs:
@@ -995,6 +1154,55 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
         onChanged: _busy ? null : (value) => setState(() => update(value ?? 0)),
       );
 
+  Future<void> _editOrderStock(
+    BuildContext dialog,
+    int branchId,
+    SupplyProduct product,
+  ) async {
+    FocusScope.of(dialog).unfocus();
+    final groups = _store
+        .supplyReceiptGroups(_actor, branchId, product.id)
+        .toList();
+    if (groups.isEmpty) {
+      await showDialog<void>(
+        context: dialog,
+        builder: (ctx) => AlertDialog(
+          title: Text(product.name),
+          content: Text(t('orderReceiptWarehouse')),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(t('cancel')),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+    final group =
+        groups.singleOrNull ??
+        await showDialog<SupplyStorageGroup>(
+          context: dialog,
+          builder: (ctx) => SimpleDialog(
+            title: Text(t('storageChooseBalanceTarget')),
+            children: [
+              for (final item in groups)
+                ListTile(
+                  title: Text(item.name),
+                  subtitle: Text(
+                    item.stock[product.id]?.quantity == null
+                        ? '—'
+                        : '${_number(item.stock[product.id]!.quantity!)} ${item.stock[product.id]!.unit}',
+                  ),
+                  onTap: () => Navigator.pop(ctx, item),
+                ),
+            ],
+          ),
+        );
+    if (group == null || !dialog.mounted) return;
+    await editStorageQuantity(dialog, _store, _actor, group, product);
+  }
+
   _StockMap _stockOf(int branchId) {
     final result = <int, Map<String, num>>{};
     for (final group in _catalog.storageGroups) {
@@ -1033,6 +1241,7 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
     SupplyProduct product,
     _OrderEntry entry,
     Map<String, num> quantities, {
+    required VoidCallback editStock,
     required StateSetter update,
     required bool enabled,
     required List<_AnalogOffer> analogs,
@@ -1135,8 +1344,22 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
                         ),
                     ],
                   ),
-                  Text(
-                    '${t('stockQuantity')}:${stock.isEmpty ? '' : ' $stock'}',
+                  TextButton(
+                    key: ValueKey('order-stock-$inputKey'),
+                    onPressed: enabled ? editStock : null,
+                    style: TextButton.styleFrom(padding: EdgeInsets.zero),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.edit_outlined, size: 17),
+                        const SizedBox(width: 5),
+                        Flexible(
+                          child: Text(
+                            "${t('stockQuantity')}: ${stock.isEmpty ? '—' : stock}",
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                   if (offers.isNotEmpty)
                     DropdownButtonFormField<String>(
