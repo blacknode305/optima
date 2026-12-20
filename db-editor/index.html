@@ -1522,6 +1522,15 @@ function missingWarehouse(row) {
   return !row.branchIds.length||row.branchIds.some(branch=>!db().groups.some(group=>
     !group.isUnassigned&&group.branchId===branch&&group.productIds.includes(row.id)));
 }
+const orderWeekOptions=['Понедельник','Вторник','Среда','Четверг','Пятница','Суббота','Воскресенье'].map((name,i)=>[i+1,name]);
+function orderMatchesWeek(row,f){
+  return (!f.orderDay||weekday(new Date(row.confirmedAt))===Number(f.orderDay))&&
+    (!f.deliveryDay||weekday(new Date(row.expectedDay+'T12:00:00'))===Number(f.deliveryDay));
+}
+function scheduleMatchesWeek(schedule,orderDay,deliveryDay){
+  return (!orderDay||items(schedule?.orderDays).includes(Number(orderDay)))&&
+    (!deliveryDay||items(schedule?.deliveryDays??schedule?.days).includes(Number(deliveryDay)));
+}
 function visibleRows() {
   const f=filters(),query=norm(f.query),branch=Number(f.branch)||null,supplier=Number(f.supplier)||null,warehouse=Number(f.warehouse)||null;
   const match=(...values)=>!query||norm(values.flat(Infinity).filter(Boolean).join(' ')).includes(query);
@@ -1545,7 +1554,7 @@ function visibleRows() {
           (row.stock.updatedAt==null||dayKey(new Date(row.stock.updatedAt))!==dayKey(new Date()))));
       case 'orders':return match(row.supplierName,row.branchName,row.expectedDay,row.lines.map(line=>line.name))&&
         (!branch||row.branchId===branch)&&(!supplier||row.supplierId===supplier)&&
-        (!f.status||(f.status==='received'?row.receivedAt!=null:row.receivedAt==null));
+        orderMatchesWeek(row,f)&&(!f.status||(f.status==='received'?row.receivedAt!=null:row.receivedAt==null));
       case 'declarations':return ((f.documentType??'eaeu')==='all'||documentType(row)===(f.documentType??'eaeu')) &&
         match(row.organization,row.documentNumber,row.internalNumber,row.details?.manufacturerName,
           documentAttachments(row).map(file=>file.name),documentProducts(row)) &&
@@ -1616,12 +1625,12 @@ function paintFilters() {
   const search=input(f.query??'',{type:'search',id:'search','aria-label':'Поиск в разделе',
     placeholder:section==='declarations'?'Номер документа, внутренний номер или товар':'Поиск в разделе'});
   search.oninput=()=>{f.query=search.value;paintTable();};
-  const pick=(title,key,choices)=>{
-    const node=select([['',title],...choices],f[key]??'',{id:'filter-'+key,'aria-label':title});
+  const pick=(title,key,choices,ariaLabel=title)=>{
+    const node=select([['',title],...choices],f[key]??'',{id:'filter-'+key,'aria-label':ariaLabel});
     node.onchange=()=>{
       f[key]=node.value;
       if(key==='branch')fillWarehouseFilter();
-      if((key==='branch'||key==='warehouse')&&state.focus!=null&&
+      if((section==='orders'||key==='branch'||key==='warehouse')&&state.focus!=null&&
         !visibleRows().some(row=>row.id===state.focus)) {
         state.focus=null;
         paintInspector();
@@ -1646,6 +1655,7 @@ function paintFilters() {
   const tick=el('input',{type:'checkbox',id:'filter-today',checked:!!f.today,onchange:event=>{
     f.today=event.target.checked;paintTable();paintInspector();
   }});
+  const dayFilter=(title,key)=>el('label',{cls:'inline'},title,pick('Все дни',key,orderWeekOptions,title));
   $('filters').replaceChildren(search,
     ...(['products','suppliers','warehouses','stock','orders'].includes(section)?[pick('Все филиалы','branch',opts(db().branches))]:[]),
     ...(['products','stock','orders','declarations'].includes(section)?[pick('Все поставщики','supplier',opts(db().suppliers))]:[]),
@@ -1653,7 +1663,9 @@ function paintFilters() {
     ...(section==='products'?[pick('Заполненность','missing',[
       ['incomplete','Незаполненные'],['supplier','Без поставщика'],['branch','Без филиала'],['warehouse','Без склада'],['price','Без цены']])]:[]),
     ...(section==='stock'?[pick('Все остатки','missing',[['empty','Не внесены'],['older','Внесены раньше сегодня']])]:[]),
-    ...(section==='orders'?[pick('Все статусы','status',[['expected','Ожидаются'],['received','Получены']])]:[]),
+    ...(section==='orders'?[pick('Все статусы','status',[['expected','Ожидаются'],['received','Получены']]),
+      dayFilter('День заявки','orderDay'),dayFilter('День поставки','deliveryDay'),
+      btn('Сбросить дни',()=>{f.orderDay=f.deliveryDay='';$('filter-orderDay').value=$('filter-deliveryDay').value='';paintTable();},'small')]:[]),
     ...(section==='declarations'?[pick(documentTerms[0][1],'term',documentTerms.slice(1)),
       el('label',{cls:'inline document-date-filter'},'Истекает не позже',date)]:[]),
     ...(['products','suppliers','warehouses','stock'].includes(section)?[el('label',{cls:'toggle'},tick,'Заявки на сегодня')]:[]));
@@ -1675,6 +1687,12 @@ function paintTable() {
   const table=el('table',{},el('thead',{},el('tr',{},el('th',{cls:'check-cell'},all),HEADS[section].map((title,i)=>
     sortHeader(section,title,i,sort)))),
     el('tbody',{},entries.map(({row,cells})=>{
+      if(section==='orders'){
+        const created=new Date(row.confirmedAt);
+        cells=cells.slice();
+        cells[0]=[row.supplierName,row.branchName+' · Заявка '+WEEK[weekday(created)-1]+' '+dayKey(created)];
+        cells[1]=[WEEK[weekday(new Date(row.expectedDay+'T12:00:00'))-1]+' '+row.expectedDay,cells[1][1]];
+      }
       const open=()=>{state.focus=row.id;paintTable();paintInspector();};
       return el('tr',{'data-row':row.id,cls:row.id===state.focus?'selected':'',tabIndex:0,onclick:open,
         onkeydown:event=>{if(event.target===event.currentTarget&&event.key==='Enter')open();}},
@@ -2643,16 +2661,22 @@ function newSupplierOrder(branch,supplier){
 function chooseOrder(){
   const branch=select([['','Выбери филиал'],...opts(db().branches)],filters().branch??'',{id:'order-branch'});
   const supplier=select([['','Выбери поставщика']], '', {id:'order-supplier'});
+  const scheduleDay=key=>select([['','Все дни'],...orderWeekOptions],'',{id:'schedule-'+key});
+  const orderDay=scheduleDay('orderDay'),deliveryDay=scheduleDay('deliveryDay');
   function available(){
     const id=pickedId(branch),selected=pickedId(supplier);
     const rows=sortNames(db().suppliers).filter(row=>id!=null&&
-      (!Object.keys(row.schedules??{}).length||Object.hasOwn(row.schedules,id))&&db().productsForOrder(row.id,id).length);
-    supplier.replaceChildren(el('option',{value:''},'Выбери поставщика'),
+      (!Object.keys(row.schedules??{}).length||Object.hasOwn(row.schedules,id))&&
+      scheduleMatchesWeek(row.schedules?.[id],orderDay.value,deliveryDay.value)&&db().productsForOrder(row.id,id).length);
+    supplier.replaceChildren(el('option',{value:''},id==null?'Сначала выбери филиал':rows.length?'Выбери поставщика':'Нет подходящих поставщиков'),
       ...rows.map(row=>el('option',{value:row.id},row.name)));
     supplier.value=rows.some(row=>row.id===selected)?selected:'';
   }
-  branch.onchange=available;available();
-  dialog('Новая заявка',[pair(field('Филиал',branch),field('Поставщик',supplier))],()=>{
+  branch.onchange=orderDay.onchange=deliveryDay.onchange=available;available();
+  dialog('Новая заявка',[field('Филиал',branch),
+    pair(field('День заявки',orderDay),field('День поставки',deliveryDay)),
+    muted('Дни отбирают поставщиков по графику филиала. Дату поставки можно изменить в заявке.'),
+    field('Поставщик',supplier)],()=>{
     const branchRow=branchBy(pickedId(branch)),supplierRow=supplierBy(pickedId(supplier));
     requireValue(branchRow&&supplierRow,'Выбери филиал и поставщика с доступными товарами.');
     editOrder(newSupplierOrder(branchRow,supplierRow));
