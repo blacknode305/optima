@@ -20,6 +20,17 @@ if not exist "%ROOT%\tmp" mkdir "%ROOT%\tmp" || exit /b 1
 set "npm_config_cache=%ROOT%\npm-cache"
 set "PROJECT=%USERPROFILE%\_data\code\optima"
 set "CLI=%ROOT%\codex-cli\node_modules\.bin\codex.cmd"
+if not exist "%PROJECT%\.git" (
+  echo Missing local Git checkout in %PROJECT%.
+  exit /b 1
+)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PROJECT%\tools\Install.ps1" -Ensure
+if errorlevel 1 (
+  echo Setup incomplete. Review the error above.
+  pause
+  exit /b 1
+)
+if exist "%ROOT%\node22\npm.cmd" set "PATH=%ROOT%\node22;%PATH%"
 if exist "%CLI%" goto local
 where codex >nul 2>&1
 if not errorlevel 1 goto installed

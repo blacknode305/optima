@@ -1,3 +1,4 @@
+param([switch]$Ensure)
 $ErrorActionPreference = 'Stop'
 $root = "$env:USERPROFILE\_data\sdk"
 $env:ANDROID_USER_HOME = "$root\android-user"
@@ -42,21 +43,38 @@ function Install-OptimaArchive($name,$url,$digest,$dest,$testFile) {
 Install-OptimaArchive 'jdk17' 'https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_windows_hotspot_17.0.21.1_2.zip' 'eafba0944f777abdc74d5aad16049c9b5a1275b6ce99e2939ba9f7f3e6f08c87' $env:JAVA_HOME 'bin\java.exe'
 Install-OptimaArchive 'android-cli' 'https://dl.google.com/android/repository/commandlinetools-win-17093898_latest.zip' '38b020bc7228564ced7ca5657410569f2528e1a64d4987d9a3eb5ca19c2fdf4a' $cli 'bin\sdkmanager.bat'
 Install-OptimaArchive 'flutter-3.50.3' 'https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.50.3-stable.zip' '83e0f5179acbef95a2f01db609753820296834fb7b4e15907a425726fb9963b3' $flutter 'bin\flutter.bat'
-Set-Location $root
-& "$cli\bin\sdkmanager.bat" "--sdk_root=$env:ANDROID_HOME" 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
-if ($LASTEXITCODE -ne 0) { throw 'Android setup incomplete' }
-foreach ($item in 'cmake\3.22.1\bin\cmake.exe','platform-tools\adb.exe','platforms\android-36\android.jar','build-tools\36.0.0\aapt2.exe','ndk\28.2.13676358\source.properties') {
- if (!(Test-Path "$env:ANDROID_HOME\$item")) { throw "Missing $item. Check Android licenses and retry." }
+if ($Ensure -and !(Get-Command codex -ErrorAction SilentlyContinue) -and !(Test-Path "$root\codex-cli\node_modules\.bin\codex.cmd") -and !(Get-Command npm.cmd -ErrorAction SilentlyContinue) -and !(Test-Path "$root\node22\npm.cmd")) {
+  $base = 'https://nodejs.org/dist/latest-v22.x'
+  $checks = (Invoke-WebRequest "$base/SHASUMS256.txt" -UseBasicParsing).Content
+  if ($checks -is [byte[]]) { $checks = [Text.Encoding]::UTF8.GetString($checks) }
+  if ($checks -notmatch '(?m)^([0-9a-f]{64})\s+(node-v22\.\d+\.\d+-win-x64\.zip)\s*$') { throw 'Node.js checksum not found' }
+  $fileName = $Matches[2]
+  $fileDigest = $Matches[1]
+  Install-OptimaArchive $fileName "$base/$fileName" $fileDigest "$root\node22" 'npm.cmd'
 }
-& "$flutter\bin\flutter.bat" precache --android
-if ($LASTEXITCODE -ne 0) { throw 'Flutter precache failed' }
-& "$flutter\bin\flutter.bat" doctor -v
-if ($LASTEXITCODE -ne 0) { throw 'Review Flutter diagnostics' }
-Write-Host 'Use Optima-CMD.cmd to start your project console.'
-
 $project = "$env:USERPROFILE\_data\code\optima"
-if (Test-Path "$project\pubspec.yaml") {
- Set-Location $project
- & "$flutter\bin\flutter.bat" pub get
- if ($LASTEXITCODE -ne 0) { throw 'Check dependencies' }
-} else { Write-Warning "Expected sources in $project" }
+$required = @('cmake\3.22.1\bin\cmake.exe','platform-tools\adb.exe','platforms\android-36\android.jar','build-tools\36.0.0\aapt2.exe','ndk\28.2.13676358\source.properties')
+$missing = @($required | Where-Object { !(Test-Path "$env:ANDROID_HOME\$_") })
+$stamp = "$root\optima-flutter-3.50.3.ready"
+Set-Location $root
+if (!$Ensure -or $missing.Count -gt 0) {
+  & "$cli\bin\sdkmanager.bat" "--sdk_root=$env:ANDROID_HOME" 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+  if ($LASTEXITCODE -ne 0) { throw 'Android setup incomplete' }
+  foreach ($item in $required) {
+    if (!(Test-Path "$env:ANDROID_HOME\$item")) { throw "Missing $item. Check Android licenses and retry." }
+  }
+}
+if (!$Ensure -or !(Test-Path $stamp) -or !(Test-Path "$flutter\bin\cache\dart-sdk\bin\dart.exe")) {
+  & "$flutter\bin\flutter.bat" precache --android
+  if ($LASTEXITCODE -ne 0) { throw 'Flutter precache failed' }
+  & "$flutter\bin\flutter.bat" doctor -v
+  if ($LASTEXITCODE -ne 0) { throw 'Review Flutter diagnostics' }
+  New-Item -ItemType File -Force -Path $stamp | Out-Null
+}
+Set-Location $project
+$config = Get-Item '.dart_tool\package_config.json' -ErrorAction SilentlyContinue
+$changed = @(Get-Item pubspec.yaml,pubspec.lock | Where-Object { !$config -or $_.LastWriteTimeUtc -gt $config.LastWriteTimeUtc })
+if (!$Ensure -or !$config -or $changed.Count -gt 0) {
+  & "$flutter\bin\flutter.bat" pub get
+  if ($LASTEXITCODE -ne 0) { throw 'Check dependencies' }
+}
