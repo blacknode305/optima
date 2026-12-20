@@ -1,0 +1,19 @@
+# Pages builds from the root of main. Keep project and backup files off the site.
+exclude:
+  - android
+  - apk
+  - ios
+  - lib
+  - server
+  - test
+  - tools
+  - AGENTS.md
+  - README.md
+  - LICENSE
+  - analysis_options.yaml
+  - pubspec.lock
+  - pubspec.yaml
+  - db_backup.json
+  - "*.json"
+  - "*.apk"
+  - "*.zip"
