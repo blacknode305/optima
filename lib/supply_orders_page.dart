@@ -194,6 +194,10 @@ enum _OrderAction { copy, whatsApp, receive, edit }
 
 typedef _DraftKey = ({int branchId, int supplierId});
 typedef _StockMap = Map<int, Map<String, num>>;
+typedef _BranchStock = ({
+  _StockMap totals,
+  Map<int, List<SupplyStorageGroup>> locations,
+});
 typedef _AnalogOffer = ({SupplyProduct product, SupplySupplier supplier});
 
 class _OrderEntry {
@@ -620,7 +624,7 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
     var branch = branches.firstOrNull;
     var query = initialProduct?.name.toLowerCase() ?? '';
     var submitting = false;
-    final stockByBranch = <int, _StockMap>{};
+    final stockByBranch = <int, _BranchStock>{};
     final target =
         await showDialog<({_AnalogOffer offer, SupplyBranch branch})>(
           context: context,
@@ -801,7 +805,7 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
     SupplySupplier supplier,
     SupplyBranch branch,
     List<SupplyProduct> supplierProducts,
-    Map<int, _StockMap> stockByBranch, {
+    Map<int, _BranchStock> stockByBranch, {
     required String query,
     required StateSetter update,
     required bool submitting,
@@ -865,10 +869,11 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
       }
     }
     final days = supplier.schedules[branch.id]?.deliveryDays ?? const <int>{};
-    final stock = stockByBranch.putIfAbsent(
+    final snapshot = stockByBranch.putIfAbsent(
       branch.id,
       () => _stockOf(branch.id),
     );
+    final stock = snapshot.totals;
     final totals = _draftTotals(supplier.id, products, draft);
     final stockRows = <String>[
       if (_showPrices)
@@ -921,6 +926,11 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
                             ?.id,
                     ),
                     stock[product.id] ?? const {},
+                    locations: snapshot.locations[product.id] ?? const [],
+                    refreshStock: () {
+                      stockByBranch.remove(branch.id);
+                      if (mounted && orderContext.mounted) update(() {});
+                    },
                     editStock: () async {
                       await _run(
                         () => _editOrderStock(orderContext, branch.id, product),
@@ -1203,10 +1213,14 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
     await editStorageQuantity(dialog, _store, _actor, group, product);
   }
 
-  _StockMap _stockOf(int branchId) {
+  _BranchStock _stockOf(int branchId) {
+    final locations = <int, List<SupplyStorageGroup>>{};
     final result = <int, Map<String, num>>{};
     for (final group in _catalog.storageGroups) {
       if (group.branchId != branchId) continue;
+      for (final id in group.productIds) {
+        locations.putIfAbsent(id, () => []).add(group);
+      }
       for (final entry in group.stock.entries) {
         final quantity = entry.value.quantity;
         if (quantity == null) continue;
@@ -1224,7 +1238,7 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
         );
       }
     }
-    return result;
+    return (totals: result, locations: locations);
   }
 
   Widget _hint(String text) => DecoratedBox(
@@ -1241,6 +1255,8 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
     SupplyProduct product,
     _OrderEntry entry,
     Map<String, num> quantities, {
+    required List<SupplyStorageGroup> locations,
+    required VoidCallback refreshStock,
     required VoidCallback editStock,
     required StateSetter update,
     required bool enabled,
@@ -1291,215 +1307,251 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
           horizontal: layout.size(10),
           vertical: layout.size(7),
         ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+            Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    product.name,
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                if (compare)
+                  IconButton(
+                    key: ValueKey('compare-suppliers-$inputKey'),
+                    tooltip: t('orderCompareSuppliers'),
+                    iconSize: 19,
+                    visualDensity: VisualDensity.compact,
+                    onPressed: enabled
+                        ? () => _compareProductSuppliers(
+                            dialogContext,
+                            key,
+                            product,
+                          )
+                        : null,
+                    icon: const Icon(Icons.help_outline_rounded),
+                  ),
+                if (analogs.isNotEmpty)
+                  IconButton(
+                    key: ValueKey('order-analogs-$inputKey'),
+                    tooltip: t('analogOptions'),
+                    iconSize: 19,
+                    visualDensity: VisualDensity.compact,
+                    onPressed: enabled
+                        ? () async {
+                            final offer = await _selectAnalog(
+                              dialogContext,
+                              key,
+                              product,
+                              entry,
+                              analogs,
+                            );
+                            if (offer != null && dialogContext.mounted)
+                              openAnalog(offer);
+                          }
+                        : null,
+                    icon: const Icon(Icons.swap_horiz_rounded),
+                  ),
+              ],
+            ),
+            TextButton(
+              key: ValueKey('order-stock-$inputKey'),
+              onPressed: enabled ? editStock : null,
+              style: TextButton.styleFrom(padding: EdgeInsets.zero),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          product.name,
-                          style: const TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                      ),
-                      if (compare)
-                        IconButton(
-                          key: ValueKey('compare-suppliers-$inputKey'),
-                          tooltip: t('orderCompareSuppliers'),
-                          iconSize: 19,
-                          visualDensity: VisualDensity.compact,
-                          onPressed: enabled
-                              ? () => _compareProductSuppliers(
-                                  dialogContext,
-                                  key,
-                                  product,
-                                )
-                              : null,
-                          icon: const Icon(Icons.help_outline_rounded),
-                        ),
-                      if (analogs.isNotEmpty)
-                        IconButton(
-                          key: ValueKey('order-analogs-$inputKey'),
-                          tooltip: t('analogOptions'),
-                          iconSize: 19,
-                          visualDensity: VisualDensity.compact,
-                          onPressed: enabled
-                              ? () async {
-                                  final offer = await _selectAnalog(
-                                    dialogContext,
-                                    key,
-                                    product,
-                                    entry,
-                                    analogs,
-                                  );
-                                  if (offer != null && dialogContext.mounted)
-                                    openAnalog(offer);
-                                }
-                              : null,
-                          icon: const Icon(Icons.swap_horiz_rounded),
-                        ),
-                    ],
-                  ),
-                  TextButton(
-                    key: ValueKey('order-stock-$inputKey'),
-                    onPressed: enabled ? editStock : null,
-                    style: TextButton.styleFrom(padding: EdgeInsets.zero),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.edit_outlined, size: 17),
-                        const SizedBox(width: 5),
-                        Flexible(
-                          child: Text(
-                            "${t('stockQuantity')}: ${stock.isEmpty ? '—' : stock}",
-                          ),
-                        ),
-                      ],
+                  const Icon(Icons.edit_outlined, size: 17),
+                  const SizedBox(width: 5),
+                  Flexible(
+                    child: Text(
+                      "${t('stockQuantity')}: ${stock.isEmpty ? '—' : stock}",
                     ),
                   ),
-                  if (offers.isNotEmpty)
-                    DropdownButtonFormField<String>(
-                      key: ValueKey('order-offer-$inputKey'),
-                      initialValue: offer?.id ?? '',
-                      isExpanded: true,
-                      decoration: InputDecoration(
-                        labelText: t('supplyOfferChoice'),
-                      ),
-                      items: [
-                        DropdownMenuItem(
-                          value: '',
-                          child: Text(t('supplyOfferStandard')),
-                        ),
-                        for (final item in offers)
-                          DropdownMenuItem(
-                            value: item.id,
-                            child: Text(
-                              item.label,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                      ],
-                      onChanged: enabled
-                          ? (value) => update(() {
-                              entry.offerId = value;
-                              entry.selectedPrice = null;
-                            })
-                          : null,
-                    ),
-                  if (_showPrices && unitPrice != null)
-                    if (offer == null && prices.length > 1)
-                      ActionChip(
-                        key: ValueKey('select-price-$inputKey'),
-                        label: Text(
-                          '${unitPrice.format(separator: _decimal)} ₸ / $priceUnit',
-                        ),
-                        avatar: const Icon(Icons.expand_more_rounded, size: 18),
-                        tooltip: t('orderSelectPrice'),
-                        onPressed: enabled
-                            ? () async {
-                                final price = await _choosePrice(
-                                  dialogContext,
-                                  prices,
-                                  unitPrice,
-                                  priceUnit,
-                                );
-                                if (price != null && dialogContext.mounted)
-                                  update(() => entry.selectedPrice = price);
-                              }
-                            : null,
-                      )
-                    else
-                      Text(
-                        '${unitPrice.format(separator: _decimal)} ₸ / $priceUnit',
-                      ),
-                  if (entry.quantity.trim().isNotEmpty && entry.count == null)
-                    Text(
-                      t('orderInvalidQuantity'),
-                      style: TextStyle(color: _colors.error),
-                    ),
-                  if (amount != null &&
-                      calculation?.convertedPriceQuantity != null)
-                    Text(_calculatedQuantity(calculation!)),
-                  if (calculation?.approximateAmountMinorUnits
-                      case final estimate?)
-                    Text('${t('supplyOfferEstimate')} · ~${_money(estimate)}'),
-                  if (calculation != null)
-                    Text(
-                      amount != null
-                          ? '${t('orderLineAmount')}: ${_money(amount)}'
-                          : calculation.amountTooLarge
-                          ? t('orderAmountTooLarge')
-                          : unitPrice != null
-                          ? t(
-                              sameSupplyOrderUnit(orderUnit, units.first)
-                                  ? 'orderMissingFactor'
-                                  : 'orderMissingUnitConversion',
-                              {'unit': priceUnit, 'orderUnit': orderUnit},
-                            )
-                          : t('orderMissingPrice'),
-                      style: TextStyle(
-                        color: amount == null
-                            ? _colors.onSurfaceVariant
-                            : _colors.primary,
-                      ),
-                    ),
                 ],
               ),
             ),
-            const SizedBox(width: 8),
-            SizedBox(
-              width: layout.size(64),
-              child: TextFormField(
-                key: PageStorageKey('order-quantity-$inputKey'),
-                initialValue: entry.quantity,
-                enabled: enabled,
-                textAlign: TextAlign.end,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
+            if (offers.isNotEmpty)
+              DropdownButtonFormField<String>(
+                key: ValueKey('order-offer-$inputKey'),
+                initialValue: offer?.id ?? '',
+                isExpanded: true,
+                decoration: InputDecoration(labelText: t('supplyOfferChoice')),
+                items: [
+                  DropdownMenuItem(
+                    value: '',
+                    child: Text(t('supplyOfferStandard')),
+                  ),
+                  for (final item in offers)
+                    DropdownMenuItem(
+                      value: item.id,
+                      child: Text(item.label, overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: enabled
+                    ? (value) => update(() {
+                        entry.offerId = value;
+                        entry.selectedPrice = null;
+                      })
+                    : null,
+              ),
+            if (_showPrices && unitPrice != null)
+              if (offer == null && prices.length > 1)
+                ActionChip(
+                  key: ValueKey('select-price-$inputKey'),
+                  label: Text(
+                    '${unitPrice.format(separator: _decimal)} ₸ / $priceUnit',
+                  ),
+                  avatar: const Icon(Icons.expand_more_rounded, size: 18),
+                  tooltip: t('orderSelectPrice'),
+                  onPressed: enabled
+                      ? () async {
+                          final price = await _choosePrice(
+                            dialogContext,
+                            prices,
+                            unitPrice,
+                            priceUnit,
+                          );
+                          if (price != null && dialogContext.mounted)
+                            update(() => entry.selectedPrice = price);
+                        }
+                      : null,
+                )
+              else
+                Text('${unitPrice.format(separator: _decimal)} ₸ / $priceUnit'),
+            if (entry.quantity.trim().isNotEmpty && entry.count == null)
+              Text(
+                t('orderInvalidQuantity'),
+                style: TextStyle(color: _colors.error),
+              ),
+            if (amount != null && calculation?.convertedPriceQuantity != null)
+              Text(_calculatedQuantity(calculation!)),
+            if (calculation?.approximateAmountMinorUnits case final estimate?)
+              Text('${t('supplyOfferEstimate')} · ~${_money(estimate)}'),
+            if (calculation != null)
+              Text(
+                amount != null
+                    ? '${t('orderLineAmount')}: ${_money(amount)}'
+                    : calculation.amountTooLarge
+                    ? t('orderAmountTooLarge')
+                    : unitPrice != null
+                    ? t(
+                        sameSupplyOrderUnit(orderUnit, units.first)
+                            ? 'orderMissingFactor'
+                            : 'orderMissingUnitConversion',
+                        {'unit': priceUnit, 'orderUnit': orderUnit},
+                      )
+                    : t('orderMissingPrice'),
+                style: TextStyle(
+                  color: amount == null
+                      ? _colors.onSurfaceVariant
+                      : _colors.primary,
                 ),
-                decoration: InputDecoration(
-                  labelText: t('orderQuantityShort'),
-                  isDense: true,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 10,
+              ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  flex: 5,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (locations.isEmpty) Text(t('orderReceiptWarehouse')),
+                      for (final group in locations)
+                        Padding(
+                          key: ValueKey('inline-stock-$inputKey-${group.id}'),
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: _OrderStockField(
+                            label: t('stockQuantity'),
+                            warehouse: group.name,
+                            invalid: t('invalidStockQuantity'),
+                            enabled: enabled,
+                            unit:
+                                group.stock[product.id]?.unit ??
+                                (product.unit.isEmpty ? 'шт' : product.unit),
+                            initial: group.stock[product.id]?.quantity,
+                            format: _number,
+                            save: (quantity, unit) async {
+                              try {
+                                await _store.saveSupplyStorageStock(
+                                  _actor,
+                                  groupId: group.id,
+                                  productId: product.id,
+                                  quantity: quantity,
+                                  unit: unit,
+                                );
+                                refreshStock();
+                                return true;
+                              } catch (_) {
+                                if (mounted) _toast('saveFailed');
+                                return false;
+                              }
+                            },
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-                onChanged: (value) => update(() => entry.quantity = value),
-              ),
-            ),
-            const SizedBox(width: 5),
-            SizedBox(
-              width: layout.size(73),
-              child: units.length == 1
-                  ? Text(orderUnit, textAlign: TextAlign.center)
-                  : Semantics(
-                      label: t('productOrderUnit'),
-                      child: DropdownButton<String>(
-                        key: ValueKey('order-unit-$inputKey'),
-                        value: orderUnit,
-                        isExpanded: true,
-                        menuWidth: 200,
-                        items: [
-                          for (final unit in units)
-                            DropdownMenuItem(
-                              value: unit,
-                              child: Text(
-                                unit,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                        ],
-                        onChanged: enabled
-                            ? (value) => update(() => entry.orderUnit = value)
-                            : null,
+                const SizedBox(width: 8),
+                Expanded(
+                  flex: 4,
+                  child: TextFormField(
+                    key: PageStorageKey('order-quantity-$inputKey'),
+                    initialValue: entry.quantity,
+                    enabled: enabled,
+                    textAlign: TextAlign.end,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: InputDecoration(
+                      labelText: t('orderInputLabel'),
+                      floatingLabelBehavior: FloatingLabelBehavior.always,
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 10,
                       ),
                     ),
+                    onChanged: (value) => update(() => entry.quantity = value),
+                  ),
+                ),
+                const SizedBox(width: 5),
+                SizedBox(
+                  width: layout.size(54),
+                  child: units.length == 1
+                      ? Padding(
+                          padding: const EdgeInsets.only(top: 10),
+                          child: Text(orderUnit, textAlign: TextAlign.center),
+                        )
+                      : Semantics(
+                          label: t('productOrderUnit'),
+                          child: DropdownButton<String>(
+                            key: ValueKey('order-unit-$inputKey'),
+                            value: orderUnit,
+                            isExpanded: true,
+                            menuWidth: 200,
+                            items: [
+                              for (final unit in units)
+                                DropdownMenuItem(
+                                  value: unit,
+                                  child: Text(
+                                    unit,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                            ],
+                            onChanged: enabled
+                                ? (value) =>
+                                      update(() => entry.orderUnit = value)
+                                : null,
+                          ),
+                        ),
+                ),
+              ],
             ),
           ],
         ),
@@ -2731,4 +2783,115 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
     final fraction = (minorUnits % 100).toString().padLeft(2, '0');
     return '${minorUnits ~/ 100}$_decimal$fraction ₸';
   }
+}
+
+class _OrderStockField extends StatefulWidget {
+  const _OrderStockField({
+    required this.label,
+    required this.warehouse,
+    required this.invalid,
+    required this.enabled,
+    required this.unit,
+    required this.initial,
+    required this.format,
+    required this.save,
+  });
+  final String label, warehouse, invalid, unit;
+  final bool enabled;
+  final num? initial;
+  final String Function(num) format;
+  final Future<bool> Function(num?, String) save;
+  @override
+  State<_OrderStockField> createState() => _OrderStockFieldState();
+}
+
+class _OrderStockFieldState extends State<_OrderStockField> {
+  late final controller = TextEditingController(text: display());
+  String display() =>
+      widget.initial == null ? '' : widget.format(widget.initial!);
+  bool dirty = false;
+  bool saving = false;
+  bool failed = false;
+  num? get parsed => num.tryParse(controller.text.trim().replaceAll(',', '.'));
+  bool get invalid =>
+      controller.text.trim().isNotEmpty &&
+      (parsed == null || !parsed!.isFinite || parsed! < 0 || parsed! > 1e12);
+
+  @override
+  void didUpdateWidget(_OrderStockField old) {
+    super.didUpdateWidget(old);
+    if (!dirty && old.initial != widget.initial) controller.text = display();
+  }
+
+  Future<void> commit() async {
+    if (!mounted || !dirty || saving || invalid) return;
+    setState(() {
+      saving = true;
+      failed = false;
+    });
+    final ok = await widget.save(parsed, widget.unit);
+    if (!mounted) return;
+    setState(() {
+      saving = false;
+      dirty = !ok;
+      failed = !ok;
+    });
+  }
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Focus(
+    canRequestFocus: false,
+    onFocusChange: (active) {
+      if (!active) commit();
+    },
+    child: TextFormField(
+      controller: controller,
+      enabled: widget.enabled,
+      readOnly: saving,
+      selectAllOnFocus: true,
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      textInputAction: TextInputAction.done,
+      onFieldSubmitted: (_) => commit(),
+      onChanged: (_) => setState(() {
+        dirty = true;
+        failed = false;
+      }),
+      decoration: InputDecoration(
+        labelText: widget.label,
+        floatingLabelBehavior: FloatingLabelBehavior.always,
+        border: const OutlineInputBorder(),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+        isDense: true,
+        hintText: '—',
+        helperText: widget.warehouse,
+        helperMaxLines: 3,
+        suffixText: widget.unit,
+        errorText: invalid ? widget.invalid : null,
+        errorMaxLines: 3,
+        suffixIconConstraints: const BoxConstraints(
+          minWidth: 28,
+          minHeight: 30,
+        ),
+        suffixIcon: saving
+            ? const SizedBox.square(
+                dimension: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : dirty && !invalid
+            ? IconButton(
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(),
+                onPressed: commit,
+                icon: Icon(failed ? Icons.refresh : Icons.check, size: 18),
+              )
+            : null,
+      ),
+    ),
+  );
 }

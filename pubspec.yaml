@@ -1,7 +1,7 @@
 name: optima
 description: "Рабочее приложение Оптима."
 publish_to: none
-version: 0.3.58+70
+version: 0.3.59+71
 
 environment:
   sdk: ">=3.13.0 <4.0.0"

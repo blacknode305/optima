@@ -191,6 +191,52 @@ Future<void> _closeOrder(WidgetTester tester) =>
     _tap(tester, find.byTooltip('Закрыть'));
 
 void main() {
+  testWidgets('edits stock beside order quantity for one warehouse', (
+    tester,
+  ) async {
+    final store = _store();
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SupplyOrdersPage(
+            store: store,
+            device: const OptimaPlatform(),
+            branches: store.supplyBranches(_actor),
+          ),
+        ),
+      ),
+    );
+    await _openOrder(tester);
+    final stock = find.descendant(
+      of: find.byKey(const ValueKey('inline-stock-1-2-3-5')),
+      matching: find.byType(TextFormField),
+    );
+    final order = find.byKey(const PageStorageKey('order-quantity-1-2-3'));
+    await tester.ensureVisible(stock);
+    await tester.pumpAndSettle();
+    final other = find.descendant(
+      of: find.byKey(const ValueKey('inline-stock-1-2-3-6')),
+      matching: find.byType(TextFormField),
+    );
+    expect([
+      tester.getTopLeft(stock).dy,
+      tester.getTopLeft(other).dy,
+    ], contains(tester.getTopLeft(order).dy));
+    await tester.enterText(stock, '8,5');
+    await tester.pumpAndSettle();
+    await tester.enterText(order, '3');
+    await tester.pumpAndSettle();
+    final groups = store.supplyReceiptGroups(_actor, 1, 3).toList();
+    expect(groups.firstWhere((g) => g.id == 5).stock[3]?.quantity, 8.5);
+    expect(groups.firstWhere((g) => g.id == 6).stock[3]?.quantity, 2.5);
+    expect(find.text('Остаток: 11 кг'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   test('finds the next delivery strictly after the order date', () {
     final monday = DateTime(2026, 12, 7, 9);
     expect(nextSupplyDelivery(monday, {1, 2}), DateTime(2026, 12, 8));
@@ -844,7 +890,7 @@ void main() {
       );
       await _openOrder(tester);
       expect(find.text('Остаток: 14,5 кг'), findsOneWidget);
-      expect(find.text('Остаток:'), findsOneWidget);
+      expect(find.text('Остаток: —'), findsOneWidget);
       await tester.drag(
         find.byKey(const ValueKey('supplier-order-form')),
         const Offset(0, -320),
