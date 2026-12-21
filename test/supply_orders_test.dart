@@ -191,51 +191,56 @@ Future<void> _closeOrder(WidgetTester tester) =>
     _tap(tester, find.byTooltip('Закрыть'));
 
 void main() {
-  testWidgets('edits stock beside order quantity for one warehouse', (
-    tester,
-  ) async {
-    final store = _store();
-    tester.view.physicalSize = const Size(360, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SupplyOrdersPage(
-            store: store,
-            device: const OptimaPlatform(),
-            branches: store.supplyBranches(_actor),
+  testWidgets(
+    'stock button edits the selected warehouse without changing the order',
+    (tester) async {
+      final store = _store();
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SupplyOrdersPage(
+              store: store,
+              device: const OptimaPlatform(),
+              branches: store.supplyBranches(_actor),
+            ),
           ),
         ),
-      ),
-    );
-    await _openOrder(tester);
-    final stock = find.descendant(
-      of: find.byKey(const ValueKey('inline-stock-1-2-3-5')),
-      matching: find.byType(TextFormField),
-    );
-    final order = find.byKey(const PageStorageKey('order-quantity-1-2-3'));
-    await tester.ensureVisible(stock);
-    await tester.pumpAndSettle();
-    final other = find.descendant(
-      of: find.byKey(const ValueKey('inline-stock-1-2-3-6')),
-      matching: find.byType(TextFormField),
-    );
-    expect([
-      tester.getTopLeft(stock).dy,
-      tester.getTopLeft(other).dy,
-    ], contains(tester.getTopLeft(order).dy));
-    await tester.enterText(stock, '8,5');
-    await tester.pumpAndSettle();
-    await tester.enterText(order, '3');
-    await tester.pumpAndSettle();
-    final groups = store.supplyReceiptGroups(_actor, 1, 3).toList();
-    expect(groups.firstWhere((g) => g.id == 5).stock[3]?.quantity, 8.5);
-    expect(groups.firstWhere((g) => g.id == 6).stock[3]?.quantity, 2.5);
-    expect(find.text('Остаток: 11 кг'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
+      );
+      await _openOrder(tester);
+      final order = find.byKey(const PageStorageKey('order-quantity-1-2-3'));
+      final stock = find.text('Остаток 14,5 кг');
+      final input = find.byKey(const ValueKey('storage-quantity-input'));
+      await tester.enterText(order, '3');
+      await tester.pumpAndSettle();
+      await _tap(tester, stock);
+      await _tap(tester, find.text('Основной склад'));
+      if (tester.widget<TextFormField>(input).controller!.text != '12')
+        throw StateError('initial');
+      await tester.enterText(input, '8,5');
+      await _tap(tester, find.text('Сохранить'));
+      final groups = store.supplyReceiptGroups(_actor, 1, 3).toList();
+      if (groups.firstWhere((g) => g.id == 5).stock[3]?.quantity != 8.5 ||
+          groups.firstWhere((g) => g.id == 6).stock[3]?.quantity != 2.5 ||
+          find.text('Остаток 11 кг').evaluate().isEmpty)
+        throw StateError('balances');
+      await _tap(tester, find.text('Остаток —'));
+      await tester.enterText(input, '4');
+      await _tap(tester, find.text('Сохранить'));
+      await _tap(tester, find.text('Остаток 4 кг'));
+      if (tester.widget<TextFormField>(input).controller!.text != '4')
+        throw StateError('reopen');
+      await tester.enterText(input, '7');
+      await _tap(tester, find.text('Отмена'));
+      if (find.text('Остаток 4 кг').evaluate().isEmpty ||
+          find.text('3').evaluate().isEmpty)
+        throw StateError('cancel or order');
+      if (tester.takeException() != null) throw StateError('render');
+    },
+  );
 
   test('finds the next delivery strictly after the order date', () {
     final monday = DateTime(2026, 12, 7, 9);
@@ -889,8 +894,8 @@ void main() {
         ),
       );
       await _openOrder(tester);
-      expect(find.text('Остаток: 14,5 кг'), findsOneWidget);
-      expect(find.text('Остаток: —'), findsOneWidget);
+      expect(find.text('Остаток 14,5 кг'), findsOneWidget);
+      expect(find.text('Остаток —'), findsOneWidget);
       await tester.drag(
         find.byKey(const ValueKey('supplier-order-form')),
         const Offset(0, -320),
@@ -1302,7 +1307,7 @@ void main() {
     );
     await _tap(tester, find.text('Заявки'));
     await _openOrder(tester);
-    expect(find.text('Остаток: 0 кг'), findsWidgets);
+    expect(find.text('Остаток 0 кг'), findsWidgets);
     expect(
       find.widgetWithText(DropdownButtonFormField<int>, 'Филиал'),
       findsNothing,
@@ -1470,7 +1475,7 @@ void main() {
         const ValueKey('supply-order-product-1-2-12'),
       );
       expect(
-        find.descendant(of: orderRow, matching: find.text('Остаток: 20 кг')),
+        find.descendant(of: orderRow, matching: find.text('Остаток 20 кг')),
         findsOneWidget,
       );
       expect(tester.takeException(), isNull);
@@ -2911,7 +2916,7 @@ void main() {
     await tester.pumpAndSettle();
     await _closeOrder(tester);
     await _openOrder(tester, 9);
-    expect(find.text('Остаток: 0 кг'), findsOneWidget);
+    expect(find.text('Остаток 0 кг'), findsOneWidget);
     final sugar = find.byKey(const PageStorageKey('order-quantity-1-9-10'));
     await tester.enterText(sugar, '7');
     await tester.pumpAndSettle();
