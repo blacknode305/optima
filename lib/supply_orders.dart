@@ -470,6 +470,7 @@ SupplyOrderLine supplyOrderLineForInput(
   SupplyOrderInput input, {
   required int supplierId,
   Map<int, String> documentNumbers = const {},
+  Iterable<int> productDocuments = const [],
 }) {
   final unit = supplyPriceUnit(product);
   final preferred = supplyOrderUnit(product);
@@ -523,7 +524,10 @@ SupplyOrderLine supplyOrderLineForInput(
     offerName: offer?.name,
     batchName: offer?.batch.isNotEmpty == true ? offer!.batch : null,
     declarationNumbers: [
-      for (final id in offer?.documentIds ?? const [])
+      for (final id
+          in offer != null && offer.documentIds.isNotEmpty
+              ? offer.documentIds
+              : productDocuments)
         if (documentNumbers[id] case final number?) number,
     ],
     approxWeightMilli: approximateWeight,
@@ -1137,6 +1141,15 @@ SupplyOrder _quoteSupplyOrder(
       input,
       supplierId: supplierId,
       documentNumbers: documents,
+      productDocuments: catalog.declarations
+          .where(
+            (d) =>
+                d.type == SupplyDocumentType.eaeu &&
+                d.productIds.contains(product.id) &&
+                (d.supplierId == null || d.supplierId == supplierId),
+          )
+          .map((d) => d.id)
+          .take(100),
     );
     if (line.amountTooLarge) throw const OptimaError('orderAmountTooLarge');
     lines.add(line);

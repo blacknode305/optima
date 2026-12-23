@@ -50,7 +50,12 @@ Future<void> main(List<String> arguments) async {
   final host = option('host', '127.0.0.1');
   final port = int.parse(option('port', '8765'));
   final listener = await HttpServer.bind(host, port);
-  VoiceServer(listener, keys, catalog: File(data.path + '/channels.json'));
+  VoiceServer(
+    listener,
+    keys,
+    updateFile: File('${data.path}/optima-update.json'),
+    catalog: File(data.path + '/channels.json'),
+  );
   stdout.writeln(
     'Optima voice server on ' +
         host +

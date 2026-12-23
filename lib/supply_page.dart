@@ -247,6 +247,8 @@ class _CatalogListState extends State<_CatalogList> {
   bool busy = false;
   final supplierSearch = TextEditingController();
   final productSearch = TextEditingController();
+  int productSupplierFilter = 0;
+  int declarationFilter = 0;
   int supplierBranchFilter = 0;
   int supplierOrderDayFilter = 0;
   int supplierDeliveryDayFilter = 0;
@@ -277,11 +279,30 @@ class _CatalogListState extends State<_CatalogList> {
   List<Object> get visibleRecords {
     if (widget.section == CatalogSection.products) {
       final query = productSearch.text.trim().toLowerCase();
+      final docs = catalog.declarations.toList();
+      final suppliers = {
+        for (final supplier in catalog.suppliers) supplier.id: supplier.name,
+      };
       return records
+          .cast<SupplyProduct>()
           .where(
-            (item) =>
-                query.isEmpty ||
-                (item as SupplyProduct).name.toLowerCase().contains(query),
+            (product) =>
+                product.matchesDeclarationFilter(
+                  docs,
+                  suppliers.containsKey(productSupplierFilter)
+                      ? productSupplierFilter
+                      : 0,
+                  declarationFilter,
+                ) &&
+                (query.isEmpty ||
+                    [
+                      product.commonName,
+                      product.name,
+                      product.manufacturer,
+                      for (final id in product.supplierIds) suppliers[id] ?? '',
+                      for (final offers in product.supplierOffers.values)
+                        for (final offer in offers) offer.label,
+                    ].any((text) => text.toLowerCase().contains(query))),
           )
           .toList();
     }
@@ -324,7 +345,7 @@ class _CatalogListState extends State<_CatalogList> {
     super.dispose();
   }
 
-  Future<void> edit([Object? target]) async {
+  Future<void> edit([Object? target, SupplyProduct? family]) async {
     if (busy) return;
     final id = target == null ? null : idOf(target);
     final existing = target;
@@ -335,6 +356,7 @@ class _CatalogListState extends State<_CatalogList> {
         branches: widget.branches,
         section: widget.section,
         existing: existing,
+        family: family,
       ),
     );
     if (draft == null || !mounted) return;
@@ -356,6 +378,14 @@ class _CatalogListState extends State<_CatalogList> {
           await widget.store.saveSupplyProduct(
             Role.development,
             id: id,
+            commonName: draft.values['commonName'] as String?,
+            familyId:
+                family?.familyId ??
+                (target is SupplyProduct ? target.familyId : null),
+            declarationIds: draft.values['declarationIds'] as Set<int>?,
+            scheduleChanges:
+                draft.values['scheduleChanges']
+                    as Map<int, Map<int, SupplySchedule>>,
             sourceId: draft.values['sourceId'] as String?,
             name: draft.values['name'] as String,
             unit: draft.values['unit'] as String,
@@ -425,6 +455,23 @@ class _CatalogListState extends State<_CatalogList> {
             label: Text(t('analogGroups')),
           ),
         ),
+        _supplierFilterDropdown(
+          'catalogSupplier',
+          catalog.suppliers.any((v) => v.id == productSupplierFilter)
+              ? productSupplierFilter
+              : 0,
+          [
+            for (final supplier in catalog.suppliers)
+              (supplier.id, supplier.name),
+          ],
+          (value) => setState(() => productSupplierFilter = value),
+        ),
+        const SizedBox(height: 12),
+        _supplierFilterDropdown('catalogDeclarations', declarationFilter, [
+          (1, t('withDeclaration')),
+          (2, t('withoutDeclaration')),
+        ], (value) => setState(() => declarationFilter = value)),
+        const SizedBox(height: 12),
         _productFilters(),
       ],
       if (records.isEmpty)
@@ -437,7 +484,10 @@ class _CatalogListState extends State<_CatalogList> {
           padding: const EdgeInsets.only(top: 16),
           child: Text(t('catalogNoFilterResults')),
         ),
-      for (final item in visibleRecords) _tile(item),
+      if (widget.section == CatalogSection.products)
+        ..._productFamilies(visibleRecords.cast<SupplyProduct>())
+      else
+        for (final item in visibleRecords) _tile(item),
     ],
   );
 
@@ -523,6 +573,7 @@ class _CatalogListState extends State<_CatalogList> {
     List<(int, String)> options,
     ValueChanged<int> onChanged,
   ) => DropdownButtonFormField<int>(
+    key: ValueKey((label, selected)),
     initialValue: selected,
     isExpanded: true,
     decoration: InputDecoration(
@@ -654,9 +705,37 @@ class _CatalogListState extends State<_CatalogList> {
     ]);
   }
 
+  Iterable<Widget> _productFamilies(List<SupplyProduct> rows) sync* {
+    final groups = <int, List<SupplyProduct>>{};
+    for (final item in rows) {
+      groups.putIfAbsent(item.familyId, () => []).add(item);
+    }
+    for (final group in groups.values) {
+      final first = group.first;
+      if (group.length == 1 && first.commonName.isEmpty) {
+        yield _productTile(first);
+      } else {
+        yield _compactCatalogCard(
+          'family-${first.familyId}',
+          first.commonName.isEmpty ? first.name : first.commonName,
+          [for (final product in group) _productTile(product)],
+          subtitle: group.map((p) => p.name).join(' · '),
+        );
+      }
+    }
+  }
+
   Widget _productTile(SupplyProduct product) {
+    final offerDocs = product.supplierOffers.values
+        .expand((list) => list)
+        .expand((offer) => offer.documentIds)
+        .toSet();
     final documents = catalog.declarations
-        .where((document) => document.productIds.contains(product.id))
+        .where(
+          (document) =>
+              document.productIds.contains(product.id) ||
+              offerDocs.contains(document.id),
+        )
         .toList();
     final numbers = documents
         .map(supplyDocumentNumber)
@@ -667,7 +746,15 @@ class _CatalogListState extends State<_CatalogList> {
     final placements = catalog.storageGroups
         .where((group) => group.productIds.contains(product.id))
         .toList();
+    final supplierNames = catalog.suppliers
+        .where((supplier) => product.supplierIds.contains(supplier.id))
+        .map((s) => s.name);
     return _compactCatalogCard('catalog-product-${product.id}', product.name, [
+      TextButton.icon(
+        onPressed: busy ? null : () => edit(null, product),
+        icon: const Icon(Icons.add),
+        label: Text(t('addSupplierVariant')),
+      ),
       for (final document in documents)
         Align(
           alignment: AlignmentDirectional.centerStart,
@@ -755,7 +842,7 @@ class _CatalogListState extends State<_CatalogList> {
           ),
         ],
       ),
-    ], subtitle: numbers.isEmpty ? null : numbers.join(' · '));
+    ], subtitle: [...supplierNames, ...numbers].join(' · '));
   }
 
   Future<void> _openAnalogGroups([String? initialGroup]) async {
@@ -862,6 +949,37 @@ class _CatalogListState extends State<_CatalogList> {
       );
   }
 
+  Future<void> _splitProduct(
+    SupplyProduct product,
+    SupplySupplier supplier,
+  ) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('${product.name} · ${supplier.name}'),
+        content: Text(t('splitMessage')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(t('cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(t('splitSupplier')),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && mounted)
+      await _applyProductLink(
+        () => widget.store.separateSupplierProduct(
+          Role.development,
+          product.id,
+          supplier.id,
+        ),
+      );
+  }
+
   Widget _productSupplierDetails(
     SupplyProduct product,
     SupplySupplier supplier,
@@ -889,6 +1007,11 @@ class _CatalogListState extends State<_CatalogList> {
           style: const TextStyle(fontWeight: FontWeight.w600),
         ),
         const SizedBox(height: 3),
+        if (product.supplierIds.length > 1)
+          TextButton(
+            onPressed: busy ? null : () => _splitProduct(product, supplier),
+            child: Text(t('splitSupplier')),
+          ),
         Text('${t('catalogPrices')}: ${prices.isEmpty ? '—' : prices}'),
         for (final offer in product.offersForSupplier(supplier.id))
           Text(
@@ -2045,8 +2168,7 @@ class _StorageMapPageState extends State<_StorageMapPage> {
 
   Future<void> _editQuantity(SupplyStorageGroup group, SupplyProduct product) =>
       _run(
-        () =>
-            editStorageQuantity(context, store, widget.actor, group, product),
+        () => editStorageQuantity(context, store, widget.actor, group, product),
       );
 
   Future<void> _editProduct(SupplyProduct product) async {
@@ -2064,6 +2186,12 @@ class _StorageMapPageState extends State<_StorageMapPage> {
       () => store.saveSupplyProduct(
         Role.development,
         id: product.id,
+        commonName: draft.values['commonName'] as String?,
+        familyId: product.familyId,
+        declarationIds: draft.values['declarationIds'] as Set<int>?,
+        scheduleChanges:
+            draft.values['scheduleChanges']
+                as Map<int, Map<int, SupplySchedule>>,
         sourceId: product.sourceId,
         name: draft.values['name'] as String,
         unit: draft.values['unit'] as String,
@@ -2897,11 +3025,13 @@ class _CatalogEditor extends StatefulWidget {
     required this.branches,
     required this.section,
     this.existing,
+    this.family,
   });
   final OptimaStore store;
   final List<SupplyBranch> branches;
   final CatalogSection section;
   final Object? existing;
+  final SupplyProduct? family;
   @override
   State<_CatalogEditor> createState() => _CatalogEditorState();
 }
@@ -2924,6 +3054,20 @@ class _CatalogEditorState extends State<_CatalogEditor> {
     text: existingSupplier?.contactName ?? '',
   );
   late final phone = TextEditingController(text: existingSupplier?.phone ?? '');
+  late final commonName = TextEditingController(
+    text:
+        existingProduct?.commonName ??
+        (widget.family?.commonName.isNotEmpty == true
+            ? widget.family!.commonName
+            : widget.family?.name ?? ''),
+  );
+  late final selectedDocuments = <int>{
+    for (final d in widget.store.supplyCatalog(Role.development).declarations)
+      if (d.type == SupplyDocumentType.eaeu &&
+          d.productIds.contains(existingProduct?.id))
+        d.id,
+  };
+  final scheduleChanges = <int, Map<int, SupplySchedule>>{};
   late final name = TextEditingController(
     text: switch (widget.existing) {
       SupplySupplier x => x.name,
@@ -3059,6 +3203,7 @@ class _CatalogEditorState extends State<_CatalogEditor> {
 
   @override
   void dispose() {
+    commonName.dispose();
     name.dispose();
     unit.dispose();
     manufacturer.dispose();
@@ -3165,7 +3310,14 @@ class _CatalogEditorState extends State<_CatalogEditor> {
         ];
       case CatalogSection.products:
         return [
-          text(name, 'catalogName', 100),
+          text(commonName, 'commonProductName', 100, allowEmpty: true),
+          _productSupplierSelector(catalog),
+          if (productSupplierIds.length > 1) Text(t('sharedLegacy')),
+          text(
+            name,
+            productSupplierIds.isEmpty ? 'catalogName' : 'supplierProductName',
+            100,
+          ),
           text(manufacturer, 'productManufacturer', 100, allowEmpty: true),
           text(unit, 'catalogUnit', 24, onChanged: _productUnitChanged),
           Align(
@@ -3237,7 +3389,6 @@ class _CatalogEditorState extends State<_CatalogEditor> {
                   : null,
             ),
           ),
-          _productSupplierSelector(catalog),
           ..._productAnalogFields(catalog),
           _productWarehouseSelector(catalog),
         ];
@@ -3363,46 +3514,64 @@ class _CatalogEditorState extends State<_CatalogEditor> {
   Widget _productSupplierSelector(SupplyCatalog catalog) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      Padding(
-        padding: const EdgeInsets.only(top: 12, bottom: 28),
-        child: Autocomplete<SupplySupplier>(
-          displayStringForOption: (supplier) => supplier.name,
-          optionsBuilder: (value) {
-            final query = value.text.trim().toLowerCase();
-            if (query.isEmpty) return const <SupplySupplier>[];
-            return catalog.suppliers
-                .where(
-                  (supplier) =>
-                      supplier.name.toLowerCase().contains(query) &&
-                      !productSupplierIds.contains(supplier.id),
+      if (productSupplierIds.isEmpty && widget.family != null)
+        FormField<int>(
+          validator: (_) =>
+              productSupplierIds.isEmpty ? t('catalogRequired') : null,
+          builder: (state) => state.hasError
+              ? Text(
+                  state.errorText!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
                 )
-                .take(12);
-          },
-          onSelected: (supplier) {
-            productSupplierSearchController?.clear();
-            setState(() => productSupplierIds.add(supplier.id));
-          },
-          fieldViewBuilder: (context, controller, focusNode, submit) {
-            productSupplierSearchController = controller;
-            return TextField(
-              controller: controller,
-              focusNode: focusNode,
-              onSubmitted: (_) => submit(),
-              decoration: InputDecoration(
-                labelText: t('supplierSearchPrefix'),
-                prefixIcon: const Icon(Icons.search_rounded),
-              ),
-            );
-          },
-          optionsViewBuilder: (context, onSelected, options) =>
-              _autocompleteOptions(
-                context,
-                options,
-                (supplier) => supplier.name,
-                onSelected,
-              ),
+              : const SizedBox.shrink(),
         ),
-      ),
+      if (productSupplierIds.isEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: 12, bottom: 28),
+          child: Autocomplete<SupplySupplier>(
+            displayStringForOption: (supplier) => supplier.name,
+            optionsBuilder: (value) {
+              final query = value.text.trim().toLowerCase();
+              final used = {
+                if (widget.family != null)
+                  for (final item in catalog.products)
+                    if (item.familyId == widget.family!.familyId)
+                      ...item.supplierIds,
+              };
+              return catalog.suppliers
+                  .where(
+                    (supplier) =>
+                        supplier.name.toLowerCase().contains(query) &&
+                        !productSupplierIds.contains(supplier.id) &&
+                        !used.contains(supplier.id),
+                  )
+                  .take(12);
+            },
+            onSelected: (supplier) {
+              productSupplierSearchController?.clear();
+              setState(() => productSupplierIds.add(supplier.id));
+            },
+            fieldViewBuilder: (context, controller, focusNode, submit) {
+              productSupplierSearchController = controller;
+              return TextField(
+                controller: controller,
+                focusNode: focusNode,
+                onSubmitted: (_) => submit(),
+                decoration: InputDecoration(
+                  labelText: t('supplierSearchPrefix'),
+                  prefixIcon: const Icon(Icons.search_rounded),
+                ),
+              );
+            },
+            optionsViewBuilder: (context, onSelected, options) =>
+                _autocompleteOptions(
+                  context,
+                  options,
+                  (supplier) => supplier.name,
+                  onSelected,
+                ),
+          ),
+        ),
       for (final supplier in catalog.suppliers)
         if (productSupplierIds.contains(supplier.id))
           _productSupplier(supplier),
@@ -3557,6 +3726,105 @@ class _CatalogEditorState extends State<_CatalogEditor> {
     });
   }
 
+  Widget _documentPicker(SupplySupplier supplier) {
+    final docs = widget.store
+        .supplyCatalog(Role.development)
+        .declarations
+        .where(
+          (d) =>
+              d.type == SupplyDocumentType.eaeu &&
+              (d.supplierId == null || d.supplierId == supplier.id),
+        )
+        .toList();
+    return ExpansionTile(
+      title: Text(
+        '${t("catalogDeclarations")} · ${docs.where((d) => selectedDocuments.contains(d.id)).length}',
+      ),
+      tilePadding: EdgeInsets.zero,
+      children: [
+        if (docs.isEmpty) Text(t('catalogEmpty')),
+        for (final doc in docs)
+          CheckboxListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: Text(supplyDocumentTitle(doc, widget.store.language)),
+            subtitle: Text(doc.organization),
+            value: selectedDocuments.contains(doc.id),
+            onChanged: (checked) => setState(() {
+              if (checked == true) {
+                selectedDocuments.add(doc.id);
+              } else {
+                selectedDocuments.remove(doc.id);
+              }
+            }),
+          ),
+      ],
+    );
+  }
+
+  Widget _scheduleEditor(SupplySupplier supplier, Set<int> branches) {
+    final changes = scheduleChanges.putIfAbsent(supplier.id, () => {});
+    return ExpansionTile(
+      tilePadding: EdgeInsets.zero,
+      title: Text(t('supplierSchedules')),
+      subtitle: Text(t('scheduleShared')),
+      children: [
+        for (final branch in widget.branches.where(
+          (b) => branches.contains(b.id),
+        ))
+          Builder(
+            builder: (context) {
+              final value =
+                  changes[branch.id] ??
+                  supplier.schedules[branch.id] ??
+                  const SupplySchedule();
+              return ExpansionTile(
+                title: Text(branch.name),
+                children: [
+                  for (final delivery in [false, true]) ...[
+                    Text(t(delivery ? 'deliveryDays' : 'orderDays')),
+                    Wrap(
+                      spacing: 4,
+                      children: [
+                        for (var d = 1; d <= 7; d++)
+                          FilterChip(
+                            label: Text(t('weekday$d')),
+                            selected:
+                                (delivery
+                                        ? value.deliveryDays
+                                        : value.orderDays)
+                                    .contains(d),
+                            onSelected: (yes) => setState(() {
+                              final set = {
+                                ...(delivery
+                                    ? value.deliveryDays
+                                    : value.orderDays),
+                              };
+                              if (yes) {
+                                set.add(d);
+                              } else {
+                                set.remove(d);
+                              }
+                              changes[branch.id] = SupplySchedule(
+                                orderDays: delivery ? value.orderDays : set,
+                                deliveryDays: delivery
+                                    ? set
+                                    : value.deliveryDays,
+                                note: value.note,
+                              );
+                            }),
+                          ),
+                      ],
+                    ),
+                  ],
+                ],
+              );
+            },
+          ),
+      ],
+    );
+  }
+
   Widget _productSupplier(SupplySupplier supplier) {
     final branches =
         productSupplierBranches[supplier.id] ?? _defaultSupplierBranches;
@@ -3591,12 +3859,22 @@ class _CatalogEditorState extends State<_CatalogEditor> {
                 ),
                 IconButton(
                   tooltip: t('remove'),
-                  onPressed: () =>
-                      setState(() => productSupplierIds.remove(supplier.id)),
+                  onPressed: () => setState(() {
+                    productSupplierIds.remove(supplier.id);
+                    for (final doc
+                        in widget.store
+                            .supplyCatalog(Role.development)
+                            .declarations) {
+                      if (doc.supplierId == supplier.id)
+                        selectedDocuments.remove(doc.id);
+                    }
+                  }),
                   icon: const Icon(Icons.close_rounded),
                 ),
               ],
             ),
+            _documentPicker(supplier),
+            _scheduleEditor(supplier, branches),
             for (final (index, controller) in _supplierPrices(
               supplier.id,
             ).indexed)
@@ -3762,6 +4040,12 @@ class _CatalogEditorState extends State<_CatalogEditor> {
           if (unique.isNotEmpty) prices[id] = unique.values.toList();
         }
         values.addAll({
+          'commonName': commonName.text.trim(),
+          'declarationIds': selectedDocuments,
+          'scheduleChanges': <int, Map<int, SupplySchedule>>{
+            for (final id in productSupplierIds)
+              if (scheduleChanges.containsKey(id)) id: scheduleChanges[id]!,
+          },
           'name': name.text.trim(),
           'unit': unit.text.trim(),
           'manufacturer': manufacturer.text.trim(),

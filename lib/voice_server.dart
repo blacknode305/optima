@@ -80,6 +80,7 @@ class VoiceServer {
     this._server,
     Map<String, String> keys, {
     File? catalog,
+    this.updateFile,
     ({String id, String name})? localRoom,
     String localCategory = '',
   }) : _rolesByKey = {for (final entry in keys.entries) entry.value: entry.key},
@@ -107,6 +108,7 @@ class VoiceServer {
   final HttpServer _server;
   final Map<String, String> _rolesByKey;
   final File? _catalog;
+  final File? updateFile;
   final bool _local;
   late final Timer _clock;
   var _channels = <String, _Channel>{};
@@ -117,6 +119,26 @@ class VoiceServer {
   int _sequence = 0;
 
   Future<void> _upgrade(HttpRequest request) async {
+    if (request.method == 'GET' &&
+        request.uri.path == '/optima-update.json' &&
+        updateFile != null) {
+      final response = request.response;
+      try {
+        if (await updateFile!.length() > 16384) throw const FormatException();
+        final release = jsonDecode(await updateFile!.readAsString()) as Map;
+        response.headers.contentType = ContentType.json;
+        response.headers.set('Cache-Control', 'no-store');
+        response.write(
+          jsonEncode({
+            for (final k in ['versionCode', 'url', 'sha256']) k: release[k],
+          }),
+        );
+      } catch (_) {
+        response.statusCode = 404;
+      }
+      await response.close();
+      return;
+    }
     if (request.uri.path != '/voice' ||
         !WebSocketTransformer.isUpgradeRequest(request)) {
       request.response.statusCode = HttpStatus.notFound;

@@ -369,6 +369,8 @@ class SupplyProduct {
     this.supplierAdditionalPrices = const {},
   }) : id = data['id'] as int,
        name = data['name'] as String,
+       commonName = data['commonName'] as String? ?? '',
+       familyId = data['familyId'] as int? ?? data['id'] as int,
        manufacturer = data['manufacturer'] as String? ?? '',
        analogGroup = data['analogGroup'] as String? ?? '',
        analogNote = data['analogNote'] as String? ?? '',
@@ -409,7 +411,35 @@ class SupplyProduct {
 
   final int id;
   final String name;
+  final String commonName;
+  final int familyId;
   final String manufacturer;
+
+  bool matchesDeclarationFilter(
+    Iterable<SupplyDeclaration> documents,
+    int supplierId,
+    int filter,
+  ) {
+    if (supplierId != 0 && !supplierIds.contains(supplierId)) return false;
+    if (filter == 0) return true;
+    final ids = supplierId != 0
+        ? [supplierId]
+        : supplierIds.isEmpty
+        ? [0]
+        : supplierIds;
+    return ids.any((id) {
+      final has = documents.any(
+        (doc) =>
+            doc.type == SupplyDocumentType.eaeu &&
+            (doc.supplierId == null || doc.supplierId == id) &&
+            (doc.productIds.contains(this.id) ||
+                offersForSupplier(id)
+                    .any((offer) => offer.documentIds.contains(doc.id))),
+      );
+      return filter == 1 ? has : !has;
+    });
+  }
+
   final String analogGroup;
   final String analogNote;
   final bool analogApproved;
@@ -1325,6 +1355,81 @@ extension OptimaSupplyCatalog on OptimaStore {
     );
   }
 
+  // Split only on explicit request. A shared physical balance cannot
+  // automatically be attributed to either vendor.
+  Future<void> separateSupplierProduct(
+    Role actor,
+    int productId,
+    int supplierId,
+  ) {
+    _checkSupplyAccess(actor);
+    return _writeSupplyStorage((draft) {
+      final row = _catalogRecords(
+        draft,
+        'products',
+      ).where((p) => p['id'] == productId).firstOrNull;
+      if (row == null) throw _missingSupplyReference;
+      final product = SupplyProduct.fromJson(row);
+      if (product.supplierIds.length < 2 ||
+          !product.supplierIds.contains(supplierId))
+        throw _missingSupplyReference;
+      final branches =
+          product.supplierBranchIds[supplierId] ?? product.branchIds;
+      final label = product.commonName.isEmpty
+          ? product.name
+          : product.commonName;
+      final offers = (row['supplierOffers'] as Json?)?.remove('$supplierId');
+      final next = _saveCatalogRecord(draft, 'products', null, {
+        for (final key in [
+          'name',
+          'manufacturer',
+          'unit',
+          'orderUnit',
+          'unitsPerOrderMilli',
+          'minimumStock',
+          'maximumStock',
+          'analogGroup',
+          'analogNote',
+          'analogApproved',
+          'piecesPerPriceUnit',
+          'additionalOrderUnits',
+        ])
+          if (row.containsKey(key)) key: row[key],
+        'commonName': label,
+        'familyId': product.familyId,
+        'supplierIds': [supplierId],
+        'branchIds': branches.toList(),
+        'supplierBranchIds': {'$supplierId': branches.toList()},
+        'supplierOffers': {if (offers != null) '$supplierId': offers},
+      });
+      row['commonName'] = label;
+      row['supplierIds'] = product.supplierIds
+          .where((id) => id != supplierId)
+          .toList();
+      row.remove('supplierId');
+      (row['supplierBranchIds'] as Json?)?.remove('$supplierId');
+      for (final price in _catalogRecords(draft, 'prices')) {
+        if (price['supplierId'] == supplierId &&
+            price['productId'] == productId)
+          price['productId'] = next;
+      }
+      for (final supplier in _catalogRecords(draft, 'suppliers')) {
+        if (supplier['id'] != supplierId) continue;
+        final order = supplier['orderProductIds'] as List?;
+        if (order != null && order.contains(productId))
+          order[order.indexOf(productId)] = next;
+      }
+      for (final doc in _catalogRecords(draft, 'declarations')) {
+        if (doc['supplierId'] != supplierId) continue;
+        final ids = _catalogIntSet(doc, 'productIds', 'productId').toSet();
+        if (ids.remove(productId)) {
+          doc['productIds'] = [...ids, next];
+          doc.remove('productId');
+        }
+      }
+    });
+  }
+
   Future<void> saveSupplyProduct(
     Role actor, {
     int? id,
@@ -1333,6 +1438,10 @@ extension OptimaSupplyCatalog on OptimaStore {
     required String unit,
     required String orderUnit,
     String? manufacturer,
+    String? commonName,
+    int? familyId,
+    Set<int>? declarationIds,
+    Map<int, Map<int, SupplySchedule>> scheduleChanges = const {},
     int? unitsPerOrderMilli,
     List<String>? additionalOrderUnits,
     ({num? minimum, num? maximum})? stockLimits,
@@ -1354,7 +1463,9 @@ extension OptimaSupplyCatalog on OptimaStore {
     final extraUnits = additionalOrderUnits
         ?.map((unit) => unit.trim())
         .toList();
-    if (!_validText(label, 100) ||
+    if ((commonName != null &&
+            !_validText(commonName.trim(), 100, allowEmpty: true)) ||
+        !_validText(label, 100) ||
         (maker != null && !_validManufacturer(maker)) ||
         (analog != null &&
             !_validProductAnalogs(
@@ -1420,6 +1531,8 @@ extension OptimaSupplyCatalog on OptimaStore {
               : SupplyProduct.fromJson(previous).supplierBranchIds);
       final productId = _saveCatalogRecord(draft, 'products', id, {
         'name': label,
+        if (commonName != null) 'commonName': commonName.trim(),
+        if (familyId != null) 'familyId': familyId,
         if (maker != null) 'manufacturer': maker,
         if (analog != null) ...{
           'analogGroup': analog.group.trim(),
@@ -1509,6 +1622,56 @@ extension OptimaSupplyCatalog on OptimaStore {
         saved?.remove('supplierId');
         saved?.remove('branchId');
         if (supplierIds.isNotEmpty) saved?.remove('priceMinorUnits');
+      }
+      if (commonName != null && familyId != null) {
+        for (final row in _catalogRecords(draft, 'products')) {
+          if ((row['familyId'] ?? row['id']) == familyId)
+            row['commonName'] = commonName.trim();
+        }
+      }
+      if (declarationIds != null) {
+        final missing = declarationIds.toSet();
+        for (final doc in _catalogRecords(draft, 'declarations')) {
+          if ((doc['documentType'] ?? 'eaeu') != 'eaeu') continue;
+          final ids = _catalogIntSet(doc, 'productIds', 'productId').toSet();
+          final was = ids.contains(productId);
+          if (missing.remove(doc['id'])) {
+            if (!was &&
+                doc['supplierId'] != null &&
+                !supplierIds.contains(doc['supplierId']))
+              throw _missingSupplyReference;
+            ids.add(productId);
+          } else {
+            ids.remove(productId);
+          }
+          if (was != ids.contains(productId)) {
+            doc['productIds'] = ids.toList();
+            doc.remove('productId');
+          }
+        }
+        if (missing.isNotEmpty) throw _missingSupplyReference;
+      }
+      for (final entry in scheduleChanges.entries) {
+        if (!supplierIds.contains(entry.key)) throw _missingSupplyReference;
+        final supplier = _catalogRecords(
+          draft,
+          'suppliers',
+        ).firstWhere((row) => row['id'] == entry.key);
+        final schedules = supplier['schedules'] as Json;
+        for (final change in entry.value.entries) {
+          if (!availableBranches.contains(change.key))
+            throw _missingSupplyReference;
+          final value = change.value;
+          if (value.orderDays.isEmpty &&
+              value.deliveryDays.isEmpty &&
+              value.note.isEmpty) {
+            schedules.remove('${change.key}');
+          } else {
+            if (!_validSupplySchedule(value.toJson()))
+              throw _invalidCatalogRecord;
+            schedules['${change.key}'] = value.toJson();
+          }
+        }
       }
       if (warehouseIds.isNotEmpty) {
         final product = _catalogRecords(
@@ -2451,6 +2614,10 @@ bool _validSupplyCatalog(Json state, bool Function(Object?) validId) {
     final branchIds = _catalogIntList(product, 'branchIds', 'branchId');
     if (!validId(product['id']) ||
         !_validText(product['name'], 100) ||
+        !_validText(product['commonName'] ?? '', 100, allowEmpty: true) ||
+        (product['familyId'] != null &&
+            (product['familyId'] is! int ||
+                (product['familyId'] as int) <= 0)) ||
         (product['manufacturer'] != null &&
             !_validManufacturer(product['manufacturer'])) ||
         !_validProductAnalogs(

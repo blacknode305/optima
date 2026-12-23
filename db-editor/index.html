@@ -171,6 +171,8 @@ dialog::backdrop{background:var(--backdrop)}
 @media(max-width:1030px){:root{--navigation-default:130px;--details-default:255px}.main-area{padding:9px 8px 6px}.nav-btn{padding-inline:6px}}
 @media(max-width:740px){.top{height:auto;min-height:var(--top-height);flex-wrap:wrap;padding:7px 8px}.doc{padding-inline:8px}.app{height:auto;min-height:calc(100dvh - var(--top-height) - var(--doc-height));display:block}.pane-divider{display:none}.sidebar{padding:5px}.sidebar nav{display:flex;overflow:auto}.sidebar footer{display:none}.nav-btn{white-space:nowrap}.workspace,.workspace.with-inspector{display:block}.main-area{min-height:460px}.table-wrap{max-height:64dvh}.inspector{border-top:1px solid var(--line)}.panel-content{max-height:60dvh}}
 @media(max-width:470px){.pair{grid-template-columns:1fr}.order-grid{grid-template-columns:1fr 1fr}}
+tr.expiry-expired{--term:#d33b3b}tr.expiry-soon{--term:#ed9500}tr.expiry-valid{--term:#249061}tr.expiry-unknown{--term:#8092aa}
+tr[class*="expiry-"] td:nth-child(4){box-shadow:inset 4px 0 var(--term);background:color-mix(in srgb,var(--term) 13%,transparent);padding-left:12px}
 </style>
 </head>
 <body>
@@ -1639,12 +1641,22 @@ function paintOrderPlan(){
   $('footer').replaceChildren(el('span',{},'Поставщиков '+new Set(plan.map(r=>r.supplier.id)).size+' · Позиций '+count),
     badge('Без склада '+missing,missing?'warn':'good'));
 }
+function matchesDeclaration(product, supplier, mode) {
+  if(!mode) return true;
+  const ids=supplier?[supplier]:product.supplierIds.length?product.supplierIds:[null];
+  return ids.some(id=>{
+    const linked=new Set(items(product.supplierOffers?.[id]).flatMap(offer=>items(offer.documentIds)));
+    const has=db().catalog.declarations.some(doc=>documentType(doc)==='eaeu'&&
+      (doc.supplierId==null||doc.supplierId===id)&&(doc.productIds.includes(product.id)||linked.has(doc.id)));
+    return mode==='yes'?has:!has;
+  });
+}
 function visibleRows() {
   const f=filters(),query=norm(f.query),branch=Number(f.branch)||null,supplier=Number(f.supplier)||null,warehouse=Number(f.warehouse)||null;
   const match=(...values)=>!query||norm(values.flat(Infinity).filter(Boolean).join(' ')).includes(query);
   return rowsFor(state.section).filter(row=>{
     switch(state.section){
-      case 'products':return match(row.name,row.manufacturer,row.unit,row.id,row.analogGroup)&&(!branch||row.branchIds.includes(branch))&&
+      case 'products':return matchesDeclaration(row,supplier,f.declaration)&&match(row.commonName,row.name,row.manufacturer,row.unit,row.id,row.analogGroup)&&(!branch||row.branchIds.includes(branch))&&
         (!supplier||row.supplierIds.includes(supplier))&&(!warehouse||groupBy(warehouse)?.productIds.includes(row.id))&&
         ((!f.orderDay&&!f.deliveryDay)||(warehouse?[groupBy(warehouse)?.branchId]:branch?[branch]:row.branchIds).some(id=>db().matchesSchedule(row,id,f)))&&
         (!f.missing||({incomplete:!row.supplierIds.length||missingWarehouse(row),supplier:!row.supplierIds.length,
@@ -1680,7 +1692,7 @@ function orderTotal(row) {
 const totalFor=row=>formatMinor(orderTotal(row));
 function rowCells(section,row) {
   switch(section){
-    case 'products':return [[row.name,row.manufacturer],row.unit||'шт',names(row.supplierIds,db().suppliers)||'—',
+    case 'products':return [[row.name,[row.commonName,row.manufacturer].filter(Boolean).join(' · ')],row.unit||'шт',names(row.supplierIds,db().suppliers)||'—',
       [String(row.branchIds.length),names(row.branchIds,db().branches)]];
     case 'suppliers':return [[row.name,row.contactName],row.phone||'—',Object.keys(row.schedules??{}).length,
       db().products.filter(product=>product.supplierIds.includes(row.id)).length];
@@ -1772,7 +1784,7 @@ function paintFilters() {
     ...(['products','suppliers','warehouses','stock','orders'].includes(section)?[pick('Все филиалы','branch',opts(db().branches))]:[]),
     ...(['products','stock','orders','declarations'].includes(section)?[pick('Все поставщики','supplier',opts(db().suppliers))]:[]),
     ...(warehouse?[warehouse]:[]),
-    ...(section==='products'?[pick('Заполненность','missing',[
+    ...(section==='products'?[pick('Декларации: все','declaration',[['yes','С декларацией'],['no','Без декларации']]),pick('Заполненность','missing',[
       ['incomplete','Незаполненные'],['supplier','Без поставщика'],['branch','Без филиала'],['warehouse','Без склада'],['price','Без цены']])]:[]),
     ...(section==='stock'?[pick('Все остатки','missing',[['empty','Не внесены'],['older','Внесены раньше сегодня']])]:[]),
     ...(section==='orders'&&state.orderView==='history'?[pick('Все статусы','status',[['expected','Ожидаются'],['received','Получены']])]:[]),
@@ -1811,7 +1823,7 @@ function paintTable() {
         cells[1]=[WEEK[weekday(new Date(row.expectedDay+'T12:00:00'))-1]+' '+row.expectedDay,cells[1][1]];
       }
       const open=()=>{state.focus=row.id;paintTable();paintInspector();};
-      return el('tr',{'data-row':row.id,cls:row.id===state.focus?'selected':'',tabIndex:0,onclick:open,
+      return el('tr',{'data-row':row.id,cls:(row.id===state.focus?'selected ':'')+(section==='declarations'?'expiry-'+(['expired','soon','unknown'].find(term=>documentTerm(row,term))||'valid'):''),tabIndex:0,onclick:open,
         onkeydown:event=>{if(event.target===event.currentTarget&&event.key==='Enter')open();}},
       el('td',{cls:'check-cell'},el('input',{type:'checkbox',checked:selected.has(row.id),
         'aria-label':'Отметить '+cells[0][0],onclick:event=>event.stopPropagation(),onchange:event=>{
@@ -1976,7 +1988,8 @@ function supplierOfferFields(supplier,previous=[]){
   return {view:el('div',{cls:'order-lines'},area,btn('Добавить вариант поставки',()=>add(),'small')),
     values:()=>forms.map(form=>form.read())};
 }
-function editProduct(row) {
+function editProduct(row,family=null) {
+  const common=input(row?.commonName??(family?.commonName||family?.name||''),{maxLength:100});
   const name=input(row?.name??'',{maxLength:100}),maker=input(row?.manufacturer??'',{maxLength:100});
   const analogGroup=input(row?.analogGroup??'',{maxLength:100});
   const analogNote=input(row?.analogNote??'',{maxLength:180});
@@ -2044,7 +2057,8 @@ function editProduct(row) {
   };
   display();
   dialog(row?'Редактировать товар':'Новый товар',[
-    pair(field('Наименование',name),field('Производитель',maker)),
+    field('Общее название (необязательно)',common),
+    pair(field('Наименование у поставщика',name),field('Производитель',maker)),
     pair(field('Единица цены / хранения',unit),field('Единица заказа',order)),
     pair(field('Единиц хранения в упаковке',factor),field('Дополнительные единицы заказа',extras)),
     pair(field('Минимальный остаток',min),field('Максимальный остаток',max)),withoutSupplier,
@@ -2073,6 +2087,9 @@ function editProduct(row) {
       const product=row??{id:db().id(),supplierIds:[],branchIds:[]};
       if(!row)db().products.push(product);
       Object.assign(product,value);
+      const familyId=family?.familyId??family?.id??product.familyId??product.id;
+      product.familyId=familyId;
+      for(const item of db().products)if((item.familyId??item.id)===familyId)item.commonName=common.value.trim();
       db().setProductLinks(product,new Map([...links].map(([id,item])=>[id,item.branchPick.values()])),independent.values());
       db().placeProductWarehouses(product,new Set(db().groups.filter(group=>
         selectedWarehouses.has(group.id)&&product.branchIds.includes(group.branchId)).map(group=>group.id)));
@@ -3317,6 +3334,9 @@ function details(section,row){
       const documents=db().catalog.declarations.filter(document=>document.productIds.includes(row.id));
       const activeBranches=db().branches.filter(branch=>row.branchIds.includes(branch.id));
       return [
+        pane(row.commonName||row.name,
+          btn('Добавить другого поставщика',()=>editProduct(null,row),'small'),
+          ...db().products.filter(p=>p.id!==row.id&&(p.familyId??p.id)===(row.familyId??row.id)).map(p=>btn(p.name,()=>editProduct(p),'small'))),
         pane('Документы',
           namesOrDash(documents,'declarations',documentTitle),
           btn('Прикрепить документ',()=>linkProductDocuments(row),'small')),

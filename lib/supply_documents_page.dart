@@ -383,7 +383,20 @@ class _SupplyDocumentsPageState extends State<SupplyDocumentsPage> {
         }
         if (records.isEmpty) return Text(t('catalogNoFilterResults'));
         final item = records[index - 1];
+        final term = [
+          SupplyDocumentTerm.expired,
+          SupplyDocumentTerm.soon,
+          SupplyDocumentTerm.unknown,
+          SupplyDocumentTerm.valid,
+        ].firstWhere((term) => term.matches(item.endDate, now));
+        final color = switch (term) {
+          SupplyDocumentTerm.expired => Colors.red,
+          SupplyDocumentTerm.soon => Colors.orange,
+          SupplyDocumentTerm.valid => Colors.green,
+          _ => Colors.blueGrey,
+        };
         final status = [
+          if (term == SupplyDocumentTerm.valid) t(term.labelKey),
           if (item.endDate != null)
             '${t('documentEndDate')} · ${_dateLabel(context, item.endDate)}'
           else
@@ -395,13 +408,17 @@ class _SupplyDocumentsPageState extends State<SupplyDocumentsPage> {
           if (item.organization.isNotEmpty) item.organization,
         ];
         return Card(
+          color: Color.alphaBlend(
+            color.withValues(alpha: 0.10),
+            Theme.of(context).colorScheme.surface,
+          ),
           key: ValueKey('supply-document-${item.id}'),
           elevation: 0,
           margin: const EdgeInsets.only(bottom: 6),
           child: ExpansionTile(
             key: PageStorageKey('document-details-${item.id}'),
             dense: true,
-            leading: const Icon(Icons.description_outlined),
+            leading: Icon(Icons.description_outlined, color: color),
             title: Text(supplyDocumentTitle(item, _store.language)),
             subtitle: Text(
               status.join(' · '),

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'app_updates.dart';
 import 'chat_task_widgets.dart';
 import 'conference.dart';
 import 'developer_ai_page.dart';
@@ -75,6 +76,20 @@ class _OptimaWorkspaceState extends State<OptimaWorkspace>
   ActiveConference? _guestConference;
   ChatRoom? _hostingOnly;
   int _conferenceEpoch = 0;
+  late final _updates = AppUpdates(_device);
+  bool _updatesReady = false;
+  Future<void> _checkUpdates() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _updates.load();
+      if (!mounted) return;
+      setState(() => _updatesReady = true);
+      await _updates.check(active: () => mounted && _foreground);
+    } catch (_) {
+      if (mounted) setState(() => _updatesReady = true);
+    }
+  }
+
   bool _foreground = true;
   bool _conferenceFailed = false;
   bool _browseFailed = false;
@@ -100,6 +115,7 @@ class _OptimaWorkspaceState extends State<OptimaWorkspace>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    unawaited(_checkUpdates());
     _taskTicker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!_foreground || !mounted) return;
       final now = DateTime.now();
@@ -1577,6 +1593,26 @@ class _OptimaWorkspaceState extends State<OptimaWorkspace>
         if (_role == Role.development)
           _panel([
             _subtitle('database'),
+            if (Platform.isAndroid)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.system_update),
+                title: const Text('Обновления Optima'),
+                subtitle: Text(
+                  _updates.enabled
+                      ? 'Автообновление включено'
+                      : 'Автообновление выключено',
+                ),
+                onTap: !_updatesReady
+                    ? null
+                    : () async {
+                        await showDialog<void>(
+                          context: context,
+                          builder: (_) => UpdateSettings(_updates),
+                        );
+                        if (mounted) setState(() {});
+                      },
+              ),
             ListTile(
               leading: const Icon(Icons.cloud_upload_outlined),
               title: const Text('Обновить файл'),
