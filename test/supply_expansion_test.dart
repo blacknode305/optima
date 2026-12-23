@@ -214,15 +214,15 @@ void main() {
     expect(find.text('Остаток:'), findsNWidgets(2));
     await tester.tap(find.byTooltip('Закрыть'));
     await tester.pumpAndSettle();
-    await _tap(tester, 'Остатки');
+    await _tap(tester, 'Склады');
+    await _tap(tester, 'Склад сырья');
     await _tap(tester, 'Мука пшеничная');
-    final dialog = find.byType(AlertDialog);
-    final quantity = find
-        .descendant(of: dialog, matching: find.byType(TextFormField))
-        .first;
-    await tester.enterText(quantity, '0');
+    await tester.enterText(
+      find.byKey(const PageStorageKey('warehouse-count-input')),
+      '0',
+    );
+    await tester.tapAt(const Offset(4, 500));
     await tester.pumpAndSettle();
-    await _tap(tester, 'Сохранить');
     expect(
       store
           .supplyCatalog(Role.development)
@@ -296,7 +296,6 @@ void main() {
   ) async {
     await _openSupply(tester);
     await _tap(tester, 'Склады');
-    await _tap(tester, 'Филиал Лободы');
     await _tap(tester, 'Склад сырья');
     expect(tester.takeException(), isNull);
     expect(find.text('Добавить товар по названию'), findsOneWidget);

@@ -14,7 +14,7 @@ import 'supply_offer_editor.dart';
 import 'supply_orders_page.dart';
 
 class SupplyPage extends StatelessWidget {
-  static const _ordersTabIndex = 5;
+  static const _ordersTabIndex = 4;
   const SupplyPage({
     required this.store,
     required this.device,
@@ -35,7 +35,7 @@ class SupplyPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => DefaultTabController(
-    length: 7,
+    length: 6,
     child: Column(
       children: [
         Padding(
@@ -49,7 +49,6 @@ class SupplyPage extends StatelessWidget {
                 'catalogSuppliers',
                 'catalogProducts',
                 'catalogStorageMap',
-                'catalogStock',
                 'catalogOrders',
                 'catalogDeclarations',
               ])
@@ -72,7 +71,6 @@ class SupplyPage extends StatelessWidget {
                   section: section,
                 ),
               _StorageMapPage(store: store, device: device),
-              _StockCollectionPage(store: store, branches: branches),
               SupplyOrdersPage(
                 store: store,
                 device: device,
@@ -1108,8 +1106,8 @@ class SupplyOperatorPage extends StatelessWidget {
     }
     return DefaultTabController(
       key: ValueKey(branch.id),
-      length: 3,
-      initialIndex: 2,
+      length: 2,
+      initialIndex: 1,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1122,11 +1120,7 @@ class SupplyOperatorPage extends StatelessWidget {
           ),
           TabBar(
             tabs: [
-              for (final label in [
-                'catalogStorageMap',
-                'catalogStock',
-                'catalogOrders',
-              ])
+              for (final label in ['catalogStorageMap', 'catalogOrders'])
                 Tab(
                   height: OptimaLayout.of(context).size(44),
                   text: translate(store.language, label),
@@ -1137,17 +1131,12 @@ class SupplyOperatorPage extends StatelessWidget {
             child: TabBarView(
               children: [
                 _StorageMapPage(store: store, device: device, actor: actor),
-                _StockCollectionPage(
-                  store: store,
-                  branches: branches,
-                  actor: actor,
-                ),
                 SupplyOrdersPage(
                   store: store,
                   device: device,
                   branches: branches,
                   actor: actor,
-                  tabIndex: 2,
+                  tabIndex: 1,
                 ),
               ],
             ),
@@ -1217,33 +1206,32 @@ _StockFreshness _stockFreshness(SupplyStorageStock? stock, DateTime today) {
       : _StockFreshness.earlier;
 }
 
-class _StockCollectionPage extends StatefulWidget {
-  const _StockCollectionPage({
+class _StorageMapPage extends StatefulWidget {
+  const _StorageMapPage({
     required this.store,
-    required this.branches,
+    required this.device,
     this.actor = Role.development,
   });
 
   final OptimaStore store;
-  final List<SupplyBranch> branches;
+  final OptimaPlatform device;
   final Role actor;
 
   @override
-  State<_StockCollectionPage> createState() => _StockCollectionPageState();
+  State<_StorageMapPage> createState() => _StorageMapPageState();
 }
 
-class _StockCollectionPageState extends State<_StockCollectionPage> {
-  final _warehouseSearch = TextEditingController();
-  final _supplierSearch = TextEditingController();
-  int _branchId = 0;
-  String _query = '';
-  bool _todayOrdersOnly = false;
-  bool _busy = false;
+enum _StorageProductAction { stock, edit, move, remove, delete }
+
+class _StorageMapPageState extends State<_StorageMapPage> {
   Timer? _dayRollover;
-
-  String t(String key, [Map<String, Object> fields = const {}]) =>
-      translate(widget.store.language, key, fields);
-
+  final _supplierSearch = TextEditingController();
+  String? _active;
+  String _rowId(
+    String scope,
+    SupplyStorageGroup group,
+    SupplyProduct product,
+  ) => '$scope:${group.id}:${product.id}';
   void _showShortages(List<SupplyStockShortage> items) {
     showDialog<void>(
       context: context,
@@ -1308,38 +1296,6 @@ class _StockCollectionPageState extends State<_StockCollectionPage> {
       setState(() {});
       _scheduleDayRollover();
     });
-  }
-
-  @override
-  void dispose() {
-    _dayRollover?.cancel();
-    _warehouseSearch.dispose();
-    _supplierSearch.dispose();
-    super.dispose();
-  }
-
-  Future<void> _edit(SupplyStorageGroup group, SupplyProduct product) => _run(
-    () => editStorageQuantity(
-      context,
-      widget.store,
-      widget.actor,
-      group,
-      product,
-    ),
-  );
-
-  Future<void> _run(Future<void> Function() action) async {
-    if (_busy) return;
-    setState(() => _busy = true);
-    try {
-      await action();
-    } on OptimaError catch (error) {
-      _showError(t(error.code));
-    } on PlatformException {
-      _showError(t('deviceUnavailable'));
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
   }
 
   Future<void> _openDisplaySettings(bool bySupplier, bool byBranch) async {
@@ -1427,392 +1383,6 @@ class _StockCollectionPageState extends State<_StockCollectionPage> {
     ];
   }
 
-  void _showError(String message) {
-    if (mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(message)));
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final layout = OptimaLayout.of(context);
-    final branchNames = {
-      for (final branch in widget.branches) branch.id: branch.name,
-    };
-    final branchId = branchNames.containsKey(_branchId) ? _branchId : 0;
-    final catalog = widget.store.supplyOrderCatalog(widget.actor);
-    final bySupplier = widget.store.stockGroupedBySupplier(widget.actor);
-    final byBranch = widget.store.stockGroupedByBranch(widget.actor);
-    final showBranches = byBranch && branchId == 0;
-    final groupSearch = bySupplier ? _supplierSearch : _warehouseSearch;
-    final groupQuery = groupSearch.text.trim().toLowerCase();
-    final today = DateTime.now();
-    final suppliers = catalog.suppliers;
-    final supplierById = {
-      for (final supplier in suppliers) supplier.id: supplier,
-    };
-    final productById = {
-      for (final product in catalog.products) product.id: product,
-    };
-    final shortages = widget.store
-        .lowSupplyStock(widget.actor)
-        .where((item) => branchId == 0 || item.branchId == branchId)
-        .toList();
-    final hasLimits =
-        shortages.isNotEmpty ||
-        productById.values.any((product) => product.minimumStock != null);
-    final warehouses = <_StockSection>[];
-    final warehousesByBranch = <int, List<_StockSection>>{};
-    final groups = catalog.storageGroups.toList();
-    for (final group in [
-      ...groups.where((group) => !group.isUnassigned),
-      ...groups.where((group) => group.isUnassigned),
-    ]) {
-      final groupBranchId = group.branchId;
-      if (groupBranchId == null || !branchNames.containsKey(groupBranchId)) {
-        continue;
-      }
-      if (branchId != 0 && groupBranchId != branchId) continue;
-      final entries = <_StockEntry>[];
-      for (final productId in group.productIds) {
-        final product = productById[productId];
-        if (product == null || !product.name.toLowerCase().contains(_query)) {
-          continue;
-        }
-        final supplierIds = product.supplierIds.where((id) {
-          final supplier = supplierById[id];
-          return supplier != null &&
-              supplySupplierServesBranch(supplier, groupBranchId) &&
-              supplyProductCanOrder(product, id, groupBranchId) &&
-              (!_todayOrdersOnly ||
-                  supplySupplierTakesOrdersOn(
-                    supplier,
-                    groupBranchId,
-                    today.weekday,
-                  ));
-        }).toSet();
-        if (supplierIds.isEmpty) continue;
-        entries.add((group: group, product: product, supplierIds: supplierIds));
-      }
-      if (entries.isEmpty) continue;
-      final section = (
-        id: '${group.id}',
-        title: group.name,
-        branchName: branchNames[groupBranchId],
-        entries: entries,
-      );
-      if (showBranches) {
-        warehousesByBranch.putIfAbsent(groupBranchId, () => []).add(section);
-      } else {
-        warehouses.add(section);
-      }
-    }
-
-    List<_StockSection> visibleSections(List<_StockSection> warehouses) =>
-        (bySupplier ? _supplierSections(warehouses, suppliers) : warehouses)
-            .where(
-              (section) => section.title.toLowerCase().contains(groupQuery),
-            )
-            .toList();
-
-    final sections = showBranches
-        ? const <_StockSection>[]
-        : visibleSections(warehouses);
-    final branchSections = [
-      if (showBranches)
-        for (final branch in widget.branches)
-          (
-            branch: branch,
-            sections: visibleSections(
-              warehousesByBranch[branch.id] ?? const [],
-            ),
-          ),
-    ].where((group) => group.sections.isNotEmpty).toList();
-    final bodyCount = showBranches ? branchSections.length : sections.length;
-
-    return ListView.builder(
-      key: const PageStorageKey('supply-stock-collection'),
-      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      padding: layout.supplyInsets(),
-      itemCount: 1 + bodyCount,
-      itemBuilder: (context, index) {
-        if (index == 0) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (widget.actor == Role.development) ...[
-                _StorageBranchFilter(
-                  key: const ValueKey('stock-branch-filter'),
-                  branchId: branchId,
-                  branches: widget.branches,
-                  language: widget.store.language,
-                  onChanged: _busy
-                      ? null
-                      : (value) => setState(() => _branchId = value ?? 0),
-                ),
-                SizedBox(height: layout.supplyFilterGap),
-              ],
-              Row(
-                children: [
-                  Expanded(
-                    child: TextFormField(
-                      key: const ValueKey('stock-product-search'),
-                      initialValue: _query,
-                      enabled: !_busy,
-                      decoration: InputDecoration(
-                        labelText: t('filterByProduct'),
-                        prefixIcon: const Icon(Icons.search_rounded, size: 20),
-                      ),
-                      onChanged: (value) =>
-                          setState(() => _query = value.trim().toLowerCase()),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  IconButton.outlined(
-                    tooltip: t('stockDisplaySettings'),
-                    onPressed: _busy
-                        ? null
-                        : () => _openDisplaySettings(bySupplier, byBranch),
-                    icon: const Icon(Icons.settings_outlined, size: 20),
-                  ),
-                ],
-              ),
-              SizedBox(height: layout.supplyFilterGap),
-              TextField(
-                key: ValueKey(
-                  bySupplier
-                      ? 'stock-supplier-search'
-                      : 'stock-warehouse-search',
-                ),
-                controller: groupSearch,
-                enabled: !_busy,
-                onChanged: (_) => setState(() {}),
-                decoration: InputDecoration(
-                  labelText: t(
-                    bySupplier ? 'filterByNamePrefix' : 'filterByStorage',
-                  ),
-                  prefixIcon: const Icon(Icons.search_rounded, size: 20),
-                  suffixIcon: groupSearch.text.isEmpty
-                      ? null
-                      : IconButton(
-                          tooltip: t('clearFilter'),
-                          onPressed: _busy
-                              ? null
-                              : () => setState(groupSearch.clear),
-                          icon: const Icon(Icons.close_rounded, size: 19),
-                        ),
-                ),
-              ),
-              CheckboxListTile(
-                key: const ValueKey('stock-orders-today'),
-                value: _todayOrdersOnly,
-                onChanged: _busy
-                    ? null
-                    : (value) =>
-                          setState(() => _todayOrdersOnly = value ?? false),
-                title: Text(t('stockOrdersTodayOnly')),
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-              ),
-              if (hasLimits)
-                OutlinedButton.icon(
-                  onPressed: () => _showShortages(shortages),
-                  icon: const Icon(Icons.inventory_2_outlined, size: 18),
-                  label: Text('${t('stockLowTitle')} · ${shortages.length}'),
-                ),
-              const SizedBox(height: 6),
-              if (bodyCount == 0)
-                Text(
-                  t(
-                    groups.isEmpty
-                        ? 'noStorageGroups'
-                        : _query.isEmpty &&
-                              groupQuery.isEmpty &&
-                              !_todayOrdersOnly
-                        ? 'stockNoOrderableProducts'
-                        : 'storageNoFilterResults',
-                  ),
-                ),
-            ],
-          );
-        }
-        if (showBranches) {
-          final group = branchSections[index - 1];
-          final colors = Theme.of(context).colorScheme;
-          return Card(
-            key: ValueKey('stock-branch-${group.branch.id}'),
-            margin: EdgeInsets.only(bottom: layout.supplySpacing),
-            elevation: 0,
-            color: colors.surface,
-            shape: RoundedRectangleBorder(
-              side: BorderSide(color: colors.outlineVariant),
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: ExpansionTile(
-              key: PageStorageKey('stock-branch-expansion-${group.branch.id}'),
-              dense: true,
-              minTileHeight: layout.supplyTileHeight,
-              leading: const Icon(Icons.store_outlined),
-              title: Text(group.branch.name),
-              childrenPadding: layout.supplyInsets(top: 0, bottom: 8),
-              children: [
-                for (final section in group.sections)
-                  _section(
-                    section,
-                    branchNames,
-                    today,
-                    bySupplier: bySupplier,
-                    initiallyExpanded: false,
-                    scopeBranchId: group.branch.id,
-                  ),
-              ],
-            ),
-          );
-        }
-        return _section(
-          sections[index - 1],
-          branchNames,
-          today,
-          bySupplier: bySupplier,
-          initiallyExpanded: index == 1,
-        );
-      },
-    );
-  }
-
-  Widget _section(
-    _StockSection section,
-    Map<int, String> branchNames,
-    DateTime today, {
-    required bool bySupplier,
-    required bool initiallyExpanded,
-    int? scopeBranchId,
-  }) {
-    final colors = Theme.of(context).colorScheme;
-    final layout = OptimaLayout.of(context);
-    var fresh = 0;
-    var earlier = 0;
-    for (final entry in section.entries) {
-      switch (_stockFreshness(entry.group.stock[entry.product.id], today)) {
-        case _StockFreshness.today:
-          fresh++;
-        case _StockFreshness.earlier:
-          earlier++;
-        case _StockFreshness.missing:
-          break;
-      }
-    }
-    final total = section.entries.length;
-    final missing = total - fresh - earlier;
-    final subtitle = [
-      if (scopeBranchId == null)
-        if (section.branchName case final name?) name,
-      if (total > 0) t('stockTodayOf', {'count': fresh, 'total': total}),
-      if (earlier > 0) t('stockEarlierCount', {'count': earlier}),
-      if (missing > 0) t('stockMissingCount', {'count': missing}),
-    ];
-    final kind = bySupplier ? 'supplier' : 'warehouse';
-    final scope = scopeBranchId == null ? '' : '$scopeBranchId-';
-    return Card(
-      key: ValueKey('stock-$kind-$scope${section.id}'),
-      margin: EdgeInsets.only(bottom: layout.supplySpacing),
-      color: colors.surfaceContainer,
-      surfaceTintColor: Colors.transparent,
-      elevation: 0,
-      clipBehavior: Clip.antiAlias,
-      child: ExpansionTile(
-        key: PageStorageKey('stock-$kind-tiles-$scope${section.id}'),
-        dense: true,
-        minTileHeight: layout.supplyTileHeight,
-        initiallyExpanded: initiallyExpanded,
-        title: Text(section.title),
-        subtitle: subtitle.isEmpty ? null : Text(subtitle.join(' · ')),
-        children: [
-          for (final entry in section.entries)
-            _stockRow(
-              entry.group,
-              entry.product,
-              today,
-              location: bySupplier
-                  ? [
-                      if (scopeBranchId == null)
-                        if (branchNames[entry.group.branchId] case final name?)
-                          name,
-                      entry.group.name,
-                    ].join(' · ')
-                  : null,
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _stockRow(
-    SupplyStorageGroup group,
-    SupplyProduct product,
-    DateTime today, {
-    String? location,
-  }) {
-    final stock = group.stock[product.id];
-    final quantity = stock?.quantity;
-    final updated = stock?.updatedAt;
-    final colors = Theme.of(context).colorScheme;
-    final tint = switch (_stockFreshness(stock, today)) {
-      _StockFreshness.missing => colors.onSurfaceVariant,
-      _StockFreshness.today => const Color(0xFF3CA370),
-      _StockFreshness.earlier => null,
-    };
-    return ListTile(
-      key: ValueKey('stock-count-${group.id}-${product.id}'),
-      dense: true,
-      minVerticalPadding: OptimaLayout.of(context).size(4),
-      tileColor: tint == null
-          ? colors.surfaceContainer
-          : Color.alphaBlend(
-              tint.withValues(
-                alpha: colors.brightness == Brightness.dark ? 0.22 : 0.15,
-              ),
-              colors.surfaceContainer,
-            ),
-      title: Text(product.name),
-      subtitle: Text(
-        [
-          if (location != null) location,
-          if (quantity == null)
-            t('stockNotCounted')
-          else
-            '${_formatStorageQuantity(quantity)} ${stock!.unit}',
-          if (updated != null)
-            '${t('stockUpdatedAt')}: ${formatSupplyDateTime(context, updated)}',
-        ].join('\n'),
-      ),
-      trailing: const Icon(Icons.edit_outlined, size: 19),
-      enabled: !_busy,
-      onTap: _busy ? null : () => _edit(group, product),
-    );
-  }
-}
-
-class _StorageMapPage extends StatefulWidget {
-  const _StorageMapPage({
-    required this.store,
-    required this.device,
-    this.actor = Role.development,
-  });
-
-  final OptimaStore store;
-  final OptimaPlatform device;
-  final Role actor;
-
-  @override
-  State<_StorageMapPage> createState() => _StorageMapPageState();
-}
-
-enum _StorageProductAction { stock, edit, move, remove, delete }
-
-class _StorageMapPageState extends State<_StorageMapPage> {
   bool busy = false;
   int _branchId = 0;
   bool _todayOrdersOnly = false;
@@ -1836,6 +1406,8 @@ class _StorageMapPageState extends State<_StorageMapPage> {
 
   @override
   void dispose() {
+    _dayRollover?.cancel();
+    _supplierSearch.dispose();
     _endStorageDrag();
     _scroll.dispose();
     productFilter.dispose();
@@ -2312,6 +1884,129 @@ class _StorageMapPageState extends State<_StorageMapPage> {
     }
   }
 
+  String _counts(Iterable<SupplyStorageStock?> values) {
+    final now = DateTime.now();
+    var fresh = 0, old = 0, missing = 0;
+    for (final value in values) {
+      switch (_stockFreshness(value, now)) {
+        case _StockFreshness.today:
+          fresh++;
+        case _StockFreshness.earlier:
+          old++;
+        case _StockFreshness.missing:
+          missing++;
+      }
+    }
+    final total = fresh + old + missing;
+    return [
+      if (total == 0)
+        t('storageProductCount', {'count': 0})
+      else
+        t('stockTodayOf', {'count': fresh, 'total': total}),
+      if (old > 0) t('stockEarlierCount', {'count': old}),
+      if (missing > 0) t('stockMissingCount', {'count': missing}),
+    ].join(' · ');
+  }
+
+  Future<void> _saveCount(
+    SupplyStorageGroup group,
+    SupplyProduct product,
+    num? quantity,
+    String unit,
+  ) async {
+    try {
+      await store.saveSupplyStorageStock(
+        widget.actor,
+        groupId: group.id,
+        productId: product.id,
+        quantity: quantity,
+        unit: unit,
+      );
+      if (mounted) setState(() {});
+    } on OptimaError catch (e) {
+      if (mounted) _toast(t(e.code));
+    } catch (_) {
+      if (mounted) _toast(t('saveFailed'));
+    }
+  }
+
+  Widget _supplierGroup(
+    _StockSection section,
+    int? branchId,
+    Map<int, String> names,
+  ) {
+    final scope =
+        'supplier-${branchId == null ? '' : '$branchId-'}${section.id}';
+    final entries = section.entries;
+    return Card(
+      key: ValueKey('stock-$scope'),
+      child: ExpansionTile(
+        key: PageStorageKey('stock-$scope-expanded'),
+        dense: true,
+        title: Text(section.title),
+        subtitle: Text(
+          _counts(entries.map((e) => e.group.stock[e.product.id])),
+        ),
+        children: [
+          for (final (i, entry) in entries.indexed)
+            _productRow(
+              entry.group,
+              entry.product,
+              i,
+              reorderable: false,
+              scope: scope,
+              location: [
+                if (branchId == null) names[entry.group.branchId],
+                entry.group.name,
+              ].whereType<String>().join(' · '),
+              next: i + 1 < entries.length
+                  ? _rowId(scope, entries[i + 1].group, entries[i + 1].product)
+                  : null,
+            ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _supplierCards(
+    List<SupplyStorageGroup> visible,
+    List<SupplySupplier> suppliers,
+    int? branchId,
+    Map<int, String> names,
+  ) {
+    final sections = <_StockSection>[];
+    final now = DateTime.now();
+    final byId = {for (final supplier in suppliers) supplier.id: supplier};
+    for (final group in visible) {
+      final branch = group.branchId;
+      if (branch == null) continue;
+      final entries = <_StockEntry>[];
+      for (final product in _products(group)) {
+        final ids = product.supplierIds.where((id) {
+          final supplier = byId[id];
+          return supplier != null &&
+              supplySupplierServesBranch(supplier, branch) &&
+              supplyProductCanOrder(product, id, branch) &&
+              (!_todayOrdersOnly ||
+                  supplySupplierTakesOrdersOn(supplier, branch, now.weekday));
+        }).toSet();
+        if (ids.isNotEmpty)
+          entries.add((group: group, product: product, supplierIds: ids));
+      }
+      sections.add((
+        id: '${group.id}',
+        title: group.name,
+        branchName: names[branch],
+        entries: entries,
+      ));
+    }
+    return [
+      for (final section in _supplierSections(sections, suppliers))
+        if (_matches(section.title, _supplierSearch.text.trim()))
+          _supplierGroup(section, branchId, names),
+    ];
+  }
+
   Widget _groupCard(
     SupplyStorageGroup group,
     int index, {
@@ -2376,7 +2071,12 @@ class _StorageMapPageState extends State<_StorageMapPage> {
               ),
         title: Text(group.name, maxLines: 2, overflow: TextOverflow.ellipsis),
         subtitle: Text(
-          t('storageProductCount', {'count': groupProducts.length}),
+          [
+            if (_canManage && !store.stockGroupedByBranch(widget.actor))
+              branches.where((b) => b.id == group.branchId).firstOrNull?.name ??
+                  t('storageNoBranch'),
+            _counts(groupProducts.map((p) => group.stock[p.id])),
+          ].join(' · '),
         ),
         trailing: !_canManage
             ? null
@@ -2479,6 +2179,9 @@ class _StorageMapPageState extends State<_StorageMapPage> {
   }
 
   Widget _productList(SupplyStorageGroup group, List<SupplyProduct> products) {
+    String? next(int i) => i + 1 < products.length
+        ? _rowId('warehouse', group, products[i + 1])
+        : null;
     final canReorder =
         _canManage &&
         !group.isUnassigned &&
@@ -2489,7 +2192,13 @@ class _StorageMapPageState extends State<_StorageMapPage> {
       return Column(
         children: [
           for (var index = 0; index < products.length; index++)
-            _productRow(group, products[index], index, reorderable: false),
+            _productRow(
+              group,
+              products[index],
+              index,
+              next: next(index),
+              reorderable: false,
+            ),
         ],
       );
     }
@@ -2505,8 +2214,13 @@ class _StorageMapPageState extends State<_StorageMapPage> {
       onReorderEnd: (_) => _endStorageDrag(),
       onReorderItem: (oldIndex, newIndex) =>
           unawaited(_reorderProducts(group, oldIndex, newIndex)),
-      itemBuilder: (context, index) =>
-          _productRow(group, products[index], index, reorderable: !busy),
+      itemBuilder: (context, index) => _productRow(
+        group,
+        products[index],
+        index,
+        next: next(index),
+        reorderable: !busy,
+      ),
     );
   }
 
@@ -2515,9 +2229,28 @@ class _StorageMapPageState extends State<_StorageMapPage> {
     SupplyProduct product,
     int index, {
     required bool reorderable,
+    required String? next,
+    String scope = 'warehouse',
+    String? location,
   }) {
     final layout = OptimaLayout.of(context);
     final stock = group.stock[product.id];
+    final id = _rowId(scope, group, product);
+    final unit = stock?.unit ?? (product.unit.isEmpty ? 'шт' : product.unit);
+    final colors = Theme.of(context).colorScheme;
+    final tint = switch (_stockFreshness(stock, DateTime.now())) {
+      _StockFreshness.today => const Color(0xFF3CA370),
+      _StockFreshness.missing => colors.onSurfaceVariant,
+      _StockFreshness.earlier => null,
+    };
+    final color = tint == null
+        ? colors.surfaceContainer
+        : Color.alphaBlend(
+            tint.withValues(
+              alpha: colors.brightness == Brightness.dark ? 0.22 : 0.15,
+            ),
+            colors.surfaceContainer,
+          );
     final otherLocations =
         (_locationsByProduct[product.id] ?? const <SupplyStorageGroup>[])
             .where((other) => other.id != group.id)
@@ -2527,8 +2260,9 @@ class _StorageMapPageState extends State<_StorageMapPage> {
         ? t('stockNotCounted')
         : '${t('stockQuantity')}: ${_formatStorageQuantity(stock!.quantity!)} ${stock.unit}';
     final subtitle = [
+      if (location != null) location,
       '${t('catalogUnit')}: ${product.unit.isEmpty ? 'шт' : product.unit}',
-      quantityText,
+      if (_active != id) quantityText,
       if (stock?.updatedAt case final date?)
         '${t('stockUpdatedAt')}: ${formatSupplyDateTime(context, date)}'
       else if (stock?.quantity != null)
@@ -2540,13 +2274,15 @@ class _StorageMapPageState extends State<_StorageMapPage> {
       key: ValueKey('storage-product-${group.id}-${product.id}'),
       margin: EdgeInsets.only(bottom: layout.supplySpacing),
       elevation: 0,
-      color: Theme.of(context).colorScheme.surfaceContainer,
+      color: color,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
         side: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
         borderRadius: BorderRadius.circular(10),
       ),
       child: ListTile(
+        key: ValueKey('stock-count-${group.id}-${product.id}'),
+        tileColor: color,
         dense: true,
         minVerticalPadding: layout.size(4),
         contentPadding: const EdgeInsetsDirectional.fromSTEB(8, 0, 4, 0),
@@ -2564,9 +2300,32 @@ class _StorageMapPageState extends State<_StorageMapPage> {
               )
             : null,
         title: Text(product.name),
-        subtitle: Text(subtitle),
+        subtitle: _active == id
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _CountInput(
+                    key: ValueKey('count-input-$id'),
+                    quantity: stock?.quantity,
+                    unit: unit,
+                    label: t('stockQuantity'),
+                    invalid: t('invalidStockQuantity'),
+                    hasNext: next != null,
+                    finish: (quantity, save, advance) {
+                      if (!mounted || _active != id) return;
+                      setState(() => _active = advance ? next : null);
+                      if (save)
+                        unawaited(_saveCount(group, product, quantity, unit));
+                    },
+                  ),
+                  Text(subtitle),
+                ],
+              )
+            : Text(subtitle),
         isThreeLine: true,
-        onTap: busy ? null : () => _editQuantity(group, product),
+        onTap: busy || _active == id
+            ? null
+            : () => setState(() => _active = id),
         trailing: !_canManage && !group.isUnassigned
             ? IconButton(
                 tooltip: t('editStockQuantity'),
@@ -2645,17 +2404,46 @@ class _StorageMapPageState extends State<_StorageMapPage> {
     SupplyBranch? branch,
     List<SupplyStorageGroup> visibleGroups,
   ) {
-    final layout = OptimaLayout.of(context);
     final regularGroups = visibleGroups
         .where((group) => !group.isUnassigned)
         .toList();
     final canReorder =
+        _canManage &&
         regularGroups.length > 1 &&
         !_todayOrdersOnly &&
         productFilter.text.trim().isEmpty &&
         storageFilter.text.trim().isEmpty;
+    final cards = <Widget>[
+      if (canReorder)
+        ReorderableListView.builder(
+          key: PageStorageKey('storage-warehouse-scroll-${branch?.id}'),
+          primary: false,
+          physics: const NeverScrollableScrollPhysics(),
+          padding: EdgeInsets.zero,
+          shrinkWrap: true,
+          buildDefaultDragHandles: false,
+          itemCount: regularGroups.length,
+          onReorderStart: (_) => _startStorageDrag(),
+          onReorderEnd: (_) => _endStorageDrag(),
+          onReorderItem: (oldIndex, newIndex) =>
+              unawaited(_reorderGroups(regularGroups, oldIndex, newIndex)),
+          itemBuilder: (context, index) =>
+              _groupCard(regularGroups[index], index, reorderable: !busy),
+        )
+      else
+        for (final group in regularGroups)
+          _groupCard(group, 0, reorderable: false),
+      for (final group in visibleGroups.where((group) => group.isUnassigned))
+        _groupCard(group, 0, reorderable: false),
+    ];
+    if (branch == null) return Column(children: cards);
+    return _branchShell(branch, cards, visibleGroups.length);
+  }
+
+  Widget _branchShell(SupplyBranch branch, List<Widget> cards, int count) {
+    final layout = OptimaLayout.of(context);
     return Card(
-      key: ValueKey('storage-branch-${branch?.id ?? 'unassigned'}'),
+      key: ValueKey('storage-branch-${branch.id}'),
       margin: EdgeInsets.only(bottom: layout.supplySpacing),
       elevation: 0,
       color: Theme.of(context).colorScheme.surface,
@@ -2664,42 +2452,18 @@ class _StorageMapPageState extends State<_StorageMapPage> {
         borderRadius: BorderRadius.circular(14),
       ),
       child: ExpansionTile(
-        key: PageStorageKey('storage-branch-expansion-${branch?.id}'),
+        key: PageStorageKey('storage-branch-expansion-${branch.id}'),
         dense: true,
         minTileHeight: layout.supplyTileHeight,
-        leading: Icon(
-          branch == null ? Icons.help_outline_rounded : Icons.store_outlined,
-        ),
-        title: Text(branch?.name ?? t('storageNoBranch')),
+        leading: Icon(Icons.store_outlined),
+        title: Text(branch.name),
         subtitle: Text(
-          t('storageCategoryCount', {'count': visibleGroups.length}),
+          store.stockGroupedBySupplier(widget.actor)
+              ? '${t('catalogSuppliers')}: $count'
+              : t('storageCategoryCount', {'count': count}),
         ),
         childrenPadding: layout.supplyInsets(top: 0, bottom: 8),
-        children: [
-          if (canReorder)
-            ReorderableListView.builder(
-              key: PageStorageKey('storage-warehouse-scroll-${branch?.id}'),
-              primary: false,
-              physics: const NeverScrollableScrollPhysics(),
-              padding: EdgeInsets.zero,
-              shrinkWrap: true,
-              buildDefaultDragHandles: false,
-              itemCount: regularGroups.length,
-              onReorderStart: (_) => _startStorageDrag(),
-              onReorderEnd: (_) => _endStorageDrag(),
-              onReorderItem: (oldIndex, newIndex) =>
-                  unawaited(_reorderGroups(regularGroups, oldIndex, newIndex)),
-              itemBuilder: (context, index) =>
-                  _groupCard(regularGroups[index], index, reorderable: !busy),
-            )
-          else
-            for (final group in regularGroups)
-              _groupCard(group, 0, reorderable: false),
-          for (final group in visibleGroups.where(
-            (group) => group.isUnassigned,
-          ))
-            _groupCard(group, 0, reorderable: false),
-        ],
+        children: cards,
       ),
     );
   }
@@ -2735,25 +2499,57 @@ class _StorageMapPageState extends State<_StorageMapPage> {
         (_locationsByProduct[productId] ??= []).add(group);
       }
     }
+
+    final bySupplier = store.stockGroupedBySupplier(widget.actor);
+    final byBranch = store.stockGroupedByBranch(widget.actor);
+    final names = {for (final b in availableBranches) b.id: b.name};
+    final shortages = store
+        .lowSupplyStock(widget.actor)
+        .where((v) => branchId == 0 || v.branchId == branchId)
+        .toList();
     final categories = <Widget>[];
-    for (final branch in availableBranches) {
-      if (branchId != 0 && branch.id != branchId) continue;
-      final visible = _visibleGroupsForBranch(branch.id);
-      if (visible.isNotEmpty) {
-        if (_canManage) {
-          categories.add(_branchCategory(branch, visible));
-        } else {
-          categories.addAll(
-            visible.map((group) => _groupCard(group, 0, reorderable: false)),
+    List<SupplyStorageGroup> visible(int? branch) =>
+        bySupplier ? _groupsForBranch(branch) : _visibleGroupsForBranch(branch);
+    if (byBranch && branchId == 0) {
+      for (final b in availableBranches) {
+        final groups = visible(b.id);
+        if (groups.isEmpty) continue;
+        if (bySupplier) {
+          final cards = _supplierCards(
+            groups,
+            storageCatalog.suppliers,
+            b.id,
+            names,
           );
+          if (cards.isNotEmpty)
+            categories.add(_branchShell(b, cards, cards.length));
+        } else {
+          categories.add(_branchCategory(b, groups));
         }
       }
-    }
-    if (_canManage && branchId == 0) {
-      final unassignedVisible = _visibleGroupsForBranch(null);
-      if (unassignedVisible.isNotEmpty) {
-        categories.add(_branchCategory(null, unassignedVisible));
+    } else {
+      final selectedIds = {
+        for (final b in availableBranches)
+          if (branchId == 0 || branchId == b.id)
+            for (final group in visible(b.id)) group.id,
+      };
+      final selected = groups
+          .where((group) => selectedIds.contains(group.id))
+          .toList();
+      if (bySupplier) {
+        categories.addAll(
+          _supplierCards(selected, storageCatalog.suppliers, null, names),
+        );
+      } else if (_canManage && selected.isNotEmpty) {
+        categories.add(_branchCategory(null, selected));
+      } else {
+        for (final group in selected)
+          categories.add(_groupCard(group, 0, reorderable: false));
       }
+    }
+    if (_canManage && branchId == 0 && !bySupplier) {
+      for (final group in visible(null))
+        categories.add(_groupCard(group, 0, reorderable: false));
     }
     return Listener(
       key: _viewport,
@@ -2784,9 +2580,24 @@ class _StorageMapPageState extends State<_StorageMapPage> {
             ),
             SizedBox(height: layout.supplyFilterGap),
           ],
-          _filterField(productFilter, 'filterByProduct'),
+          Row(
+            children: [
+              Expanded(child: _filterField(productFilter, 'filterByProduct')),
+              const SizedBox(width: 8),
+              IconButton.outlined(
+                tooltip: t('stockDisplaySettings'),
+                onPressed: busy
+                    ? null
+                    : () => _openDisplaySettings(bySupplier, byBranch),
+                icon: const Icon(Icons.settings_outlined),
+              ),
+            ],
+          ),
           SizedBox(height: layout.supplyFilterGap),
-          _filterField(storageFilter, 'filterByStorage'),
+          _filterField(
+            bySupplier ? _supplierSearch : storageFilter,
+            bySupplier ? 'filterByNamePrefix' : 'filterByStorage',
+          ),
           CheckboxListTile(
             key: const ValueKey('storage-orders-today'),
             value: _todayOrdersOnly,
@@ -2799,6 +2610,13 @@ class _StorageMapPageState extends State<_StorageMapPage> {
             controlAffinity: ListTileControlAffinity.leading,
           ),
           SizedBox(height: layout.supplyFilterGap),
+          if (shortages.isNotEmpty ||
+              _productsById.values.any((p) => p.minimumStock != null))
+            OutlinedButton.icon(
+              onPressed: () => _showShortages(shortages),
+              icon: const Icon(Icons.inventory_2_outlined, size: 18),
+              label: Text('${t('stockLowTitle')} · ${shortages.length}'),
+            ),
           if (allGroups.isEmpty)
             Text(t('noStorageGroups'))
           else if (categories.isEmpty)
@@ -4254,4 +4072,110 @@ class _SupplyBranchEditorState extends State<SupplyBranchEditor> {
       ],
     );
   }
+}
+
+class _CountInput extends StatefulWidget {
+  const _CountInput({
+    super.key,
+    required this.quantity,
+    required this.unit,
+    required this.label,
+    required this.invalid,
+    required this.hasNext,
+    required this.finish,
+  });
+  final num? quantity;
+  final String label, unit, invalid;
+  final bool hasNext;
+  final void Function(num?, bool, bool) finish;
+  @override
+  State<_CountInput> createState() => _CountInputState();
+}
+
+class _CountInputState extends State<_CountInput> {
+  final focus = FocusNode();
+  late final controller = TextEditingController(
+    text: widget.quantity?.toString().replaceAll('.', ',') ?? '',
+  );
+  bool finished = false;
+  bool dirty = false;
+  String? error;
+  @override
+  void initState() {
+    super.initState();
+    focus.addListener(_focusChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || finished) return;
+      focus.requestFocus();
+      controller.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: controller.text.length,
+      );
+      Scrollable.ensureVisible(
+        context,
+        alignment: 0.35,
+        duration: const Duration(milliseconds: 140),
+      );
+    });
+  }
+
+  void _focusChanged() {
+    if (!focus.hasFocus && !finished) _commit(false);
+  }
+
+  void _commit(bool advance) {
+    if (!mounted || finished) return;
+    final raw = controller.text.trim();
+    final value = num.tryParse(raw.replaceAll(',', '.'));
+    if (raw.isNotEmpty &&
+        (value == null || !value.isFinite || value < 0 || value > 1e12)) {
+      if (advance) {
+        setState(() => error = widget.invalid);
+        focus.requestFocus();
+        return;
+      }
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(widget.invalid)));
+      dirty = false;
+    }
+    finished = true;
+    if (focus.hasFocus) focus.unfocus();
+    widget.finish(value, dirty, advance);
+  }
+
+  @override
+  void dispose() {
+    focus.removeListener(_focusChanged);
+    focus.dispose();
+    controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 10),
+    child: TextField(
+      key: const PageStorageKey('warehouse-count-input'),
+      controller: controller,
+      focusNode: focus,
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      textInputAction: widget.hasNext
+          ? TextInputAction.next
+          : TextInputAction.done,
+      onEditingComplete: () => _commit(true),
+      onTapOutside: (_) => _commit(false),
+      onChanged: (_) {
+        dirty = true;
+        if (error != null) setState(() => error = null);
+      },
+      decoration: InputDecoration(
+        labelText: widget.label,
+        suffixText: widget.unit,
+        errorText: error,
+        errorMaxLines: 3,
+        border: const OutlineInputBorder(),
+        isDense: true,
+      ),
+    ),
+  );
 }

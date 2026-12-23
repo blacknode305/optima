@@ -191,6 +191,72 @@ Future<void> _closeOrder(WidgetTester tester) =>
     _tap(tester, find.byTooltip('Закрыть'));
 
 void main() {
+  testWidgets('Warehouse inline count moves on Enter and saves zero on blur', (
+    tester,
+  ) async {
+    final store = _store();
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SupplyPage(
+            store: store,
+            device: const OptimaPlatform(),
+            branches: store.supplyBranches(_actor),
+            edit: null,
+            openChat: null,
+            reorderBranches: null,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _tap(tester, find.widgetWithText(Tab, 'Склады'));
+    if (find.text('Остатки').evaluate().isNotEmpty)
+      throw StateError('duplicate');
+    await _tap(tester, find.text('Основной склад'));
+    Finder count(int id) => find.byKey(ValueKey('stock-count-5-$id'));
+    Finder field(int id) =>
+        find.descendant(of: count(id), matching: find.byType(TextField));
+    num? amount(int id) => store
+        .supplyCatalog(_actor)
+        .storageGroups
+        .singleWhere((g) => g.id == 5)
+        .stock[id]
+        ?.quantity;
+    final old = tester.widget<ListTile>(count(3)).tileColor;
+    await _tap(tester, count(3));
+    await tester.enterText(field(3), '2,5');
+    await tester.testTextInput.receiveAction(TextInputAction.next);
+    await tester.pumpAndSettle();
+    if (amount(3) != 2.5 ||
+        field(4).evaluate().length != 1 ||
+        !tester.widget<TextField>(field(4)).focusNode!.hasFocus)
+      throw StateError('next ${amount(3)}');
+    if (tester.widget<ListTile>(count(3)).tileColor == old)
+      throw StateError('color');
+    await tester.enterText(field(4), '0');
+    await tester.tapAt(const Offset(4, 500));
+    await tester.pumpAndSettle();
+    if (amount(4) != 0 || field(4).evaluate().isNotEmpty)
+      throw StateError('blur');
+    await _tap(tester, find.byTooltip('Настройки отображения остатков'));
+    await _tap(tester, find.text('По поставщикам'));
+    await _tap(tester, find.text('Рынок'));
+    await _tap(tester, count(3));
+    await tester.enterText(field(3), '6');
+    await tester.tapAt(const Offset(4, 500));
+    await tester.pumpAndSettle();
+    if (amount(3) != 6) throw StateError('supplier');
+    await _tap(tester, find.byTooltip('Настройки отображения остатков'));
+    await _tap(tester, find.text('По филиалам'));
+    if (find.byKey(const ValueKey('storage-branch-1')).evaluate().isEmpty)
+      throw StateError('branch');
+    if (tester.takeException() != null) throw StateError('render');
+  });
   testWidgets(
     'stock button edits the selected warehouse without changing the order',
     (tester) async {
@@ -683,11 +749,12 @@ void main() {
       expect(saran.supplierIds, {2});
       expect(saran.supplierPrices, isEmpty);
 
-      await _tap(tester, find.text('Остатки'));
+      await _tap(tester, find.widgetWithText(Tab, 'Склады'));
       await _tap(tester, find.byTooltip('Настройки отображения остатков'));
       await _tap(tester, find.text('По поставщикам'));
-      await _tap(tester, find.byKey(const ValueKey('stock-orders-today')));
+      await _tap(tester, find.byKey(const ValueKey('storage-orders-today')));
       final marketStock = find.byKey(const ValueKey('stock-supplier-2'));
+      await _tap(tester, marketStock);
       expect(
         find.descendant(
           of: marketStock,
@@ -1224,16 +1291,15 @@ void main() {
     expect(find.text('Мука'), findsOneWidget);
     expect(find.byTooltip('Действия со складом'), findsNothing);
 
-    await _tap(tester, find.text('Остатки'));
     expect(find.text('Склад Сарани'), findsNothing);
     expect(
       find.widgetWithText(DropdownButtonFormField<int>, 'Филиал'),
       findsNothing,
     );
-    await _tap(tester, find.text('Основной склад'));
+
     final salt = find.byKey(const ValueKey('stock-count-5-4'));
     final flour = find.byKey(const ValueKey('stock-count-5-3'));
-    final warehouse = find.byKey(const ValueKey('stock-warehouse-5'));
+    final warehouse = find.byKey(const ValueKey('storage-group-5'));
     expect(
       find.descendant(
         of: warehouse,
@@ -1251,18 +1317,18 @@ void main() {
       Theme.of(tester.element(flour)).colorScheme.surfaceContainer.toARGB32(),
     );
     await tester.drag(
-      find.byKey(const PageStorageKey('supply-stock-collection')),
+      find.byKey(const PageStorageKey('storage-page-scroll')),
       const Offset(0, -135),
     );
     await tester.pumpAndSettle();
     await _tap(tester, salt);
-    final form = find.descendant(
-      of: find.byType(AlertDialog),
-      matching: find.byType(TextFormField),
+    await tester.enterText(
+      find.descendant(of: salt, matching: find.byType(TextField)),
+      '0',
     );
-    await tester.enterText(form.first, '0');
+    await tester.tapAt(const Offset(4, 500));
     await tester.pumpAndSettle();
-    await _tap(tester, find.text('Сохранить'));
+
     final todayColor = tester.widget<ListTile>(salt).tileColor;
     expect(todayColor, isNot(anyOf(missingColor, oldColor)));
     expect(
@@ -1292,7 +1358,7 @@ void main() {
     );
 
     await tester.drag(
-      find.byKey(const PageStorageKey('supply-stock-collection')),
+      find.byKey(const PageStorageKey('storage-page-scroll')),
       const Offset(0, 300),
     );
     await tester.pumpAndSettle();
@@ -1328,13 +1394,17 @@ void main() {
       OptimaApp(store: store, device: const OptimaPlatform()),
     );
     await tester.pumpAndSettle();
-    await _tap(tester, find.text('Остатки'));
+    await _tap(tester, find.widgetWithText(Tab, 'Склады'));
 
-    final productSearch = find.byKey(const ValueKey('stock-product-search'));
-    final warehouseSearch = find.byKey(
-      const ValueKey('stock-warehouse-search'),
+    final productSearch = find.byKey(
+      const PageStorageKey('storage-filter-filterByProduct'),
     );
-    final supplierSearch = find.byKey(const ValueKey('stock-supplier-search'));
+    final warehouseSearch = find.byKey(
+      const PageStorageKey('storage-filter-filterByStorage'),
+    );
+    final supplierSearch = find.byKey(
+      const PageStorageKey('storage-filter-filterByNamePrefix'),
+    );
     final market = find.byKey(const ValueKey('stock-supplier-2'));
     final north = find.byKey(const ValueKey('stock-supplier-9'));
     expect(
@@ -1344,11 +1414,11 @@ void main() {
     await tester.enterText(productSearch, 'мУкА');
     await tester.enterText(warehouseSearch, 'ПоЛнИт');
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('stock-warehouse-6')), findsOneWidget);
-    expect(find.byKey(const ValueKey('stock-warehouse-5')), findsNothing);
+    expect(find.byKey(const ValueKey('storage-group-6')), findsOneWidget);
+    expect(find.byKey(const ValueKey('storage-group-5')), findsNothing);
     await tester.enterText(productSearch, 'соль');
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('stock-warehouse-6')), findsNothing);
+    expect(find.byKey(const ValueKey('storage-group-6')), findsNothing);
 
     await _tap(tester, find.byTooltip('Настройки отображения остатков'));
     await _tap(tester, find.text('По поставщикам'));
@@ -1373,7 +1443,7 @@ void main() {
     );
     await tester.enterText(productSearch, 'мука');
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('stock-warehouse-6')), findsOneWidget);
+    expect(find.byKey(const ValueKey('storage-group-6')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -1409,12 +1479,13 @@ void main() {
         OptimaApp(store: store, device: const OptimaPlatform()),
       );
       await tester.pumpAndSettle();
-      await _tap(tester, find.text('Остатки'));
+      await _tap(tester, find.widgetWithText(Tab, 'Склады'));
       await _tap(tester, find.byTooltip('Настройки отображения остатков'));
       await _tap(tester, find.text('По поставщикам'));
       expect(store.stockGroupedBySupplier(role), isTrue);
       expect(store.stockGroupedBySupplier(Role.supplySaran), isFalse);
       final market = find.byKey(const ValueKey('stock-supplier-2'));
+      await _tap(tester, market);
       final nuggets = find.descendant(
         of: market,
         matching: find.byKey(ValueKey('stock-count-${loboda.id}-12')),
@@ -1427,13 +1498,13 @@ void main() {
         findsOneWidget,
       );
       await _tap(tester, nuggets);
-      final fields = find.descendant(
-        of: find.byType(AlertDialog),
-        matching: find.byType(TextFormField),
+      await tester.enterText(
+        find.descendant(of: nuggets, matching: find.byType(TextField)),
+        '20',
       );
-      await tester.enterText(fields.first, '20');
+      await tester.tapAt(const Offset(4, 500));
       await tester.pumpAndSettle();
-      await _tap(tester, find.text('Сохранить'));
+
       final counted = store
           .supplyStorageCatalog(role)
           .storageGroups
@@ -1442,7 +1513,8 @@ void main() {
       expect(counted.quantity, 20);
       expect(counted.updatedAt, isNotNull);
 
-      await _tap(tester, find.text('Склады'));
+      await _tap(tester, find.byTooltip('Настройки отображения остатков'));
+      await _tap(tester, find.text('По складам'));
       await _tap(tester, find.text('Основной склад'));
       final search = find.byKey(
         const PageStorageKey('storage-product-entry-5'),
@@ -1505,7 +1577,7 @@ void main() {
         ),
       );
       await _tap(tester, find.text('Склады'));
-      await _tap(tester, find.text('Филиал не выбран'));
+
       final group = find.byKey(const ValueKey('storage-group-7'));
       await _tap(
         tester,
@@ -1544,17 +1616,12 @@ void main() {
       await _tap(tester, find.byKey(const ValueKey('warehouse-branch-filter')));
       await _tap(tester, find.text('Сарань').last);
       expect(find.byKey(const ValueKey('storage-branch-1')), findsNothing);
-      await _tap(
-        tester,
-        find.byKey(const PageStorageKey('storage-branch-expansion-8')),
-      );
+
       expect(find.text('Склад Сарани'), findsOneWidget);
       expect(find.text('Товары без склада'), findsOneWidget);
 
-      await _tap(tester, find.text('Остатки'));
-      await _tap(tester, find.byKey(const ValueKey('stock-branch-filter')));
-      await _tap(tester, find.text('Сарань').last);
-      expect(find.text('Склад Сарани'), findsOneWidget);
+      expect(find.byKey(const ValueKey('storage-group-11')), findsOneWidget);
+
       expect(find.text('Основной склад'), findsNothing);
       expect(tester.takeException(), isNull);
     },
@@ -1584,22 +1651,26 @@ void main() {
     );
 
     final settings = find.byTooltip('Настройки отображения остатков');
-    final lobody = find.byKey(const PageStorageKey('stock-branch-expansion-1'));
-    final saran = find.byKey(const PageStorageKey('stock-branch-expansion-8'));
-    final branchFilter = find.byKey(const ValueKey('stock-branch-filter'));
+    final lobody = find.byKey(
+      const PageStorageKey('storage-branch-expansion-1'),
+    );
+    final saran = find.byKey(
+      const PageStorageKey('storage-branch-expansion-8'),
+    );
+    final branchFilter = find.byKey(const ValueKey('warehouse-branch-filter'));
     final lobodySupplier = find.byKey(const ValueKey('stock-supplier-1-9'));
     final saranSupplier = find.byKey(const ValueKey('stock-supplier-8-9'));
     final flatSupplier = find.byKey(const ValueKey('stock-supplier-9'));
 
-    await _tap(tester, find.text('Остатки'));
+    await _tap(tester, find.widgetWithText(Tab, 'Склады'));
     expect(lobody, findsNothing);
-    expect(find.byKey(const ValueKey('stock-warehouse-5')), findsOneWidget);
+    expect(find.byKey(const ValueKey('storage-group-5')), findsOneWidget);
     await _tap(tester, settings);
     await _tap(tester, find.text('По филиалам'));
     await _tap(tester, lobody);
     await _tap(tester, saran);
-    expect(find.byKey(const ValueKey('stock-warehouse-1-5')), findsOneWidget);
-    expect(find.byKey(const ValueKey('stock-warehouse-8-11')), findsOneWidget);
+    expect(find.byKey(const ValueKey('storage-group-5')), findsOneWidget);
+    expect(find.byKey(const ValueKey('storage-group-11')), findsOneWidget);
 
     await _tap(tester, settings);
     await _tap(tester, find.text('По поставщикам'));
@@ -1610,7 +1681,9 @@ void main() {
     expect(find.byKey(const ValueKey('stock-count-11-10')), findsOneWidget);
     expect(find.byKey(const ValueKey('stock-count-5-10')), findsNothing);
 
-    final supplierSearch = find.byKey(const ValueKey('stock-supplier-search'));
+    final supplierSearch = find.byKey(
+      const PageStorageKey('storage-filter-filterByNamePrefix'),
+    );
     await tester.enterText(supplierSearch, 'рыноК');
     await tester.pumpAndSettle();
     expect(lobody, findsOneWidget);
@@ -1686,12 +1759,12 @@ void main() {
       findsNothing,
     );
     await _closeOrder(tester);
-    await _tap(tester, find.text('Остатки'));
+    await _tap(tester, find.widgetWithText(Tab, 'Склады'));
     expect(
-      find.byKey(ValueKey('stock-warehouse-${unassigned.id}')),
+      find.byKey(ValueKey('storage-group-${unassigned.id}')),
       findsNothing,
     );
-    expect(find.byKey(const ValueKey('stock-warehouse-5')), findsOneWidget);
+    expect(find.byKey(const ValueKey('storage-group-5')), findsOneWidget);
     await _tap(tester, find.byTooltip('Настройки отображения остатков'));
     await _tap(tester, find.text('По поставщикам'));
     expect(
@@ -1749,7 +1822,7 @@ void main() {
           8: SupplySchedule(orderDays: {tomorrow}),
         },
       );
-      await store.setStockGrouping(_actor, bySupplier: true);
+      await store.setStockGrouping(_actor, bySupplier: false);
       await store.setStockBranchGrouping(_actor, byBranch: true);
       await tester.pumpWidget(
         MaterialApp(
@@ -1790,23 +1863,23 @@ void main() {
       expect(flourInWarehouse, findsNothing);
       expect(find.byKey(const ValueKey('storage-group-6')), findsNothing);
 
-      final checkbox = find.byKey(const ValueKey('stock-orders-today'));
+      final checkbox = find.byKey(const ValueKey('storage-orders-today'));
       final lobody = find.byKey(
-        const PageStorageKey('stock-branch-expansion-1'),
+        const PageStorageKey('storage-branch-expansion-1'),
       );
       final saran = find.byKey(
-        const PageStorageKey('stock-branch-expansion-8'),
+        const PageStorageKey('storage-branch-expansion-8'),
       );
-      await _tap(tester, find.text('Остатки'));
-      await _tap(tester, checkbox);
-      await _tap(tester, lobody);
+      await _tap(tester, find.byTooltip('Настройки отображения остатков'));
+      await _tap(tester, find.text('По поставщикам'));
+
       await _tap(tester, saran);
       expect(find.byKey(const ValueKey('stock-supplier-1-2')), findsNothing);
       expect(find.byKey(const ValueKey('stock-supplier-1-9')), findsOneWidget);
       expect(find.byKey(const ValueKey('stock-supplier-8-2')), findsOneWidget);
       expect(find.byKey(const ValueKey('stock-supplier-8-9')), findsNothing);
       await tester.enterText(
-        find.byKey(const ValueKey('stock-product-search')),
+        find.byKey(const PageStorageKey('storage-filter-filterByProduct')),
         'САХ',
       );
       await tester.pumpAndSettle();
@@ -1833,10 +1906,12 @@ void main() {
       expect(find.byKey(const ValueKey('storage-group-11')), findsNothing);
       await _tap(tester, sugarInWarehouse);
       await tester.enterText(
-        find.widgetWithText(TextFormField, 'Остаток'),
+        find.descendant(of: sugarInWarehouse, matching: find.byType(TextField)),
         '7,5',
       );
-      await _tap(tester, find.text('Сохранить'));
+      await tester.tapAt(const Offset(4, 500));
+      await tester.pumpAndSettle();
+
       expect(
         store
             .supplyStorageCatalog(Role.supply)
@@ -1849,18 +1924,17 @@ void main() {
       await _tap(tester, warehouseCheckbox);
       expect(flourInWarehouse, findsOneWidget);
 
-      await _tap(tester, find.text('Остатки'));
       await _tap(tester, checkbox);
       expect(find.byKey(const ValueKey('stock-count-5-10')), findsOneWidget);
       expect(find.byKey(const ValueKey('stock-count-5-3')), findsNothing);
-      expect(find.byKey(const ValueKey('stock-warehouse-6')), findsNothing);
-      expect(find.byKey(const ValueKey('stock-warehouse-11')), findsNothing);
+      expect(find.byKey(const ValueKey('storage-group-6')), findsNothing);
+      expect(find.byKey(const ValueKey('storage-group-11')), findsNothing);
       await _tap(tester, find.byTooltip('Настройки отображения остатков'));
       await _tap(tester, find.text('По поставщикам'));
       expect(find.byKey(const ValueKey('stock-supplier-9')), findsOneWidget);
       expect(find.byKey(const ValueKey('stock-supplier-2')), findsNothing);
       final supplierSearch = find.byKey(
-        const ValueKey('stock-supplier-search'),
+        const PageStorageKey('storage-filter-filterByNamePrefix'),
       );
       expect(
         tester.getTopLeft(checkbox).dy,
@@ -2840,7 +2914,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(messages.last, 'Мука · 14,5 кг');
-    await _tap(tester, find.text('Остатки'));
+    await _tap(tester, find.widgetWithText(Tab, 'Склады'));
     await _tap(tester, find.text('Товары заканчиваются · 1'));
     expect(find.textContaining('До максимума ещё 5,5 кг'), findsOneWidget);
     await _tap(tester, find.text('Закрыть'));
@@ -2986,7 +3060,7 @@ void main() {
         ),
       );
       await _tap(tester, find.text('Склады'));
-      await _tap(tester, find.text('Лободы'));
+
       await _tap(tester, find.text('Основной склад'));
       final page = find.byKey(const PageStorageKey('storage-page-scroll'));
       final scroll = find

@@ -7,7 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'platform.dart';
 
-const optimaBuild = 74;
+const optimaBuild = 75;
 const defaultUpdateUrl = String.fromEnvironment('OPTIMA_UPDATE_URL');
 
 bool validUpdateEndpoint(String value) {

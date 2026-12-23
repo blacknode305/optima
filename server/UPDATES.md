@@ -5,22 +5,22 @@
 Для проверки подключения без новой сборки достаточно следующего файла.
 
 ```json
-{"versionCode":74}
+{"versionCode":75}
 ```
 
 В приложении откройте «Разработка → Настройки → База данных → Обновления Optima». Сохраните полный HTTPS-адрес файла и нажмите «Проверить сейчас». Адрес хранится только на данном устройстве. Для предустановки адреса на всех устройствах передайте при сборке `--dart-define=OPTIMA_UPDATE_URL=https://your-host.example/optima-update.json`.
 
 ## Выпуск следующей версии
 
-1. Увеличьте номер после + в pubspec.yaml и optimaBuild в lib/app_updates.dart на одну и ту же величину. В этой сборке используется 74.
+1. Увеличьте номер после + в pubspec.yaml и optimaBuild в lib/app_updates.dart на одну и ту же величину. В этой сборке используется 75.
 2. Соберите APK с тем же идентификатором установленного приложения и тем же сертификатом. Для ветки 0.3.57–0.3.62 нужен идентификатор `com.blacknode.optima.test`. Проверьте сертификат с помощью `apksigner verify --print-certs`. Обычная сборка с идентификатором `com.blacknode.optima` установится отдельно.
 3. Загрузите APK в публичный релиз blacknode305/optima на GitHub. На Windows получите SHA-256 командой `(Get-FileHash -Algorithm SHA256 .\Optima.apk).Hash.ToLowerInvariant()`.
 4. Замените файл версии на сервере. В примере ниже подставьте существующую ссылку и контрольную сумму из 64 шестнадцатеричных символов в нижнем регистре.
 
 ```json
 {
-  "versionCode": 75,
-  "url": "https://github.com/blacknode305/optima/releases/download/v0.3.63/Optima-0.3.63-arm64.apk",
+  "versionCode": 76,
+  "url": "https://github.com/blacknode305/optima/releases/download/v0.3.64/Optima-0.3.64-arm64.apk",
   "sha256": "REPLACE_WITH_SHA256"
 }
 ```
