@@ -22,14 +22,12 @@ Future<SupplyProduct?> showSupplyAnalogGroups(
         final suppliers = {for (final row in catalog.suppliers) row.id: row};
         final bestPrice = current
             ?.expand(
-              (product) => product.supplierIds
-                  .expand(
-                    (id) => _supplierQuotes(
-                      product,
-                      id,
-                    ).map((quote) => quote.price),
-                  )
-                  .map(product.pricePerPiece),
+              (product) => product.supplierIds.expand(
+                (id) => _supplierQuotes(
+                  product,
+                  id,
+                ).map((quote) => quote.measure.pricePerPiece(quote.price)),
+              ),
             )
             .whereType<num>()
             .fold<num?>(
@@ -112,7 +110,7 @@ Future<SupplyProduct?> showSupplyAnalogGroups(
                                   id,
                                 ))
                                   Text(
-                                    '${quote.name.isEmpty ? '' : '${quote.name} · '}${_comparePrice(product, quote.price, bestPrice, store.language)}',
+                                    '${quote.name.isEmpty ? '' : '${quote.name} · '}${_comparePrice(quote.measure, quote.price, bestPrice, store.language)}',
                                   ),
                               ],
                           ],
@@ -145,15 +143,18 @@ Future<SupplyProduct?> showSupplyAnalogGroups(
   );
 }
 
-Iterable<({String name, SupplyUnitPrice price})> _supplierQuotes(
-  SupplyProduct product,
-  int supplierId,
-) sync* {
+Iterable<({String name, SupplyUnitPrice price, SupplyProduct measure})>
+_supplierQuotes(SupplyProduct product, int supplierId) sync* {
   for (final price in product.pricesForSupplier(supplierId)) {
-    yield (name: '', price: price);
+    yield (name: '', price: price, measure: product.forSupplier(supplierId));
   }
   for (final offer in product.offersForSupplier(supplierId)) {
-    if (offer.price case final price?) yield (name: offer.label, price: price);
+    if (offer.price case final price?)
+      yield (
+        name: offer.label,
+        price: price,
+        measure: product.forSupplier(supplierId, offer.id),
+      );
   }
 }
 

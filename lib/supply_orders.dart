@@ -472,6 +472,8 @@ SupplyOrderLine supplyOrderLineForInput(
   Map<int, String> documentNumbers = const {},
   Iterable<int> productDocuments = const [],
 }) {
+  final primary = product.termsFor(supplierId);
+  product = product.forSupplier(supplierId, input.offerId);
   final unit = supplyPriceUnit(product);
   final preferred = supplyOrderUnit(product);
   final requested = input.orderUnit;
@@ -490,7 +492,8 @@ SupplyOrderLine supplyOrderLineForInput(
   if (input.offerId != null && offer == null)
     throw const OptimaError('orderPriceUnavailable');
   final approximateWeight =
-      offer?.approxWeightMilli != null &&
+      (offer?.terms == null || product.unitsPerOrderMilli == null) &&
+          offer?.approxWeightMilli != null &&
           {'кг', 'kg'}.contains(unit.trim().toLowerCase()) &&
           {
             'ящ',
@@ -525,9 +528,11 @@ SupplyOrderLine supplyOrderLineForInput(
     batchName: offer?.batch.isNotEmpty == true ? offer!.batch : null,
     declarationNumbers: [
       for (final id
-          in offer != null && offer.documentIds.isNotEmpty
+          in offer != null &&
+                  (offer.terms != null || offer.documentIds.isNotEmpty)
               ? offer.documentIds
-              : productDocuments)
+              : (primary?['documentIds'] as List?)?.cast<int>() ??
+                    productDocuments)
         if (documentNumbers[id] case final number?) number,
     ],
     approxWeightMilli: approximateWeight,
@@ -652,6 +657,10 @@ extension OptimaSupplyOrders on OptimaStore {
       if (supplierIds.isEmpty) continue;
       products.add({
         ...row,
+        'supplierTerms': {
+          for (final id in supplierIds)
+            if (product.termsFor(id) case final terms?) '$id': terms,
+        },
         'supplierOffers': {
           for (final id in supplierIds)
             if (product.offersForSupplier(id).isNotEmpty)
@@ -1120,10 +1129,11 @@ SupplyOrder _quoteSupplyOrder(
   };
   final documents = {
     for (final doc in catalog.declarations)
-      if (doc.documentNumber.isNotEmpty)
-        doc.id: doc.documentNumber
-      else if (doc.internalNumber.isNotEmpty)
-        doc.id: doc.internalNumber,
+      if (doc.supplierId == null || doc.supplierId == supplierId)
+        if (doc.documentNumber.isNotEmpty)
+          doc.id: doc.documentNumber
+        else if (doc.internalNumber.isNotEmpty)
+          doc.id: doc.internalNumber,
   };
   final seen = <int>{};
   final lines = <SupplyOrderLine>[];

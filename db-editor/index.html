@@ -252,6 +252,9 @@ const analogGroupKey = value => norm(value).replaceAll('ё','е');
 const pieceUnits = new Set(['шт','штука','штук','pc','pcs','дана']);
 const packageUnits = new Set(['кор','короб','коробка','ящ','ящик','уп','упак','упаковка','пач','пачка','меш','мешок','блок','box','pack','case']);
 const boxUnits = new Set(['ящ','ящик','кор','короб','коробка','box','case']);
+const termsFor=(product,id,offer=null)=>offer?.terms??product?.supplierTerms?.[id]??product??{};
+const docsFor=(product,id)=>product.supplierTerms?.[id]?.documentIds??db().catalog.declarations
+  .filter(doc=>documentType(doc)==='eaeu'&&(doc.supplierId==null||doc.supplierId===id)&&doc.productIds.includes(product.id)).map(d=>d.id);
 const offerLabel = offer => [offer.manufacturer,offer.name,offer.batch].filter(Boolean).join(' · ');
 function analogPricePerPiece(product,price) {
   const unit=norm(product.unit||'шт').replaceAll('.','');
@@ -525,6 +528,7 @@ class Database {
   setProductLinks(product, links, independentBranches = product.branchIds) {
     const previous = product.branchIds;
     product.supplierIds = [...links.keys()];
+    for(const id of Object.keys(product.supplierTerms??{}))if(!links.has(Number(id)))delete product.supplierTerms[id];
     if(product.supplierOffers)for(const id of Object.keys(product.supplierOffers)){
       if(!links.has(Number(id)))delete product.supplierOffers[id];
     }
@@ -672,24 +676,26 @@ class Database {
   }
   orderLine(product,supplier,quantityMilli,unit,price,existing,offerId=null) {
     if (existing) return {...existing,quantityMilli};
-    const base = product.unit || 'шт';
-    const preferred = product.orderUnit || base;
+
     const offer=offerId?this.offers(product,supplier).find(row=>row.id===offerId):null;
     requireValue(!offerId||offer,'Вариант поставки больше недоступен.');
-    const estimate=offer?.approxWeightMilli&&['кг','kg'].includes(norm(base))&&boxUnits.has(norm(unit).replaceAll('.',''))?
+    const terms=termsFor(product,supplier,offer),base=terms.unit||'шт',preferred=terms.orderUnit||base;
+    const estimate=(!offer?.terms||!terms.unitsPerOrderMilli)&&offer?.approxWeightMilli&&['кг','kg'].includes(norm(base))&&boxUnits.has(norm(unit).replaceAll('.',''))?
       offer.approxWeightMilli:null;
     if(offer)price=preciseOf(offer);
-    const conversion = estimate!=null?null:equalUnit(base,unit) ? 1000 : equalUnit(preferred,unit) ? product.unitsPerOrderMilli ?? null : null;
-    const manufacturer=offer?.manufacturer||product.manufacturer;
-    const numbers=items(offer?.documentIds).flatMap(id=>{
-      const doc=this.catalog.declarations.find(row=>row.id===id);
+    const conversion = estimate!=null?null:equalUnit(base,unit) ? 1000 : equalUnit(preferred,unit) ? terms.unitsPerOrderMilli ?? null : null;
+    const manufacturer=offer?.manufacturer||terms.manufacturer;
+    const docIds=offer&&(offer.terms||offer.documentIds?.length)?items(offer.documentIds):docsFor(product,supplier);
+    const numbers=docIds.flatMap(id=>{
+      const doc=this.catalog.declarations.find(row=>row.id===id&&(row.supplierId==null||row.supplierId===supplier));
       return doc?.documentNumber||doc?.internalNumber?[doc.documentNumber||doc.internalNumber]:[];
     });
     return {
       productId:product.id,name:product.name,unit:base,orderUnit:unit,quantityMilli,
       unitsPerOrderMilli:conversion, ...(manufacturer ? {manufacturer} : {}),
       ...(offer?{offerId:offer.id,offerName:offer.name,...(offer.batch?{batchName:offer.batch}:{}),
-        ...(numbers.length?{declarationNumbers:numbers}:{}),...(estimate!=null?{approxWeightMilli:estimate}:{})}:{}),
+        ...(estimate!=null?{approxWeightMilli:estimate}:{})}:{}),
+      ...(numbers.length?{declarationNumbers:numbers}:{}),
       ...(price == null ? {priceMinorUnits:null} : priceData(price,'priceMinorUnits')),
     };
   }
@@ -812,6 +818,13 @@ function validate(db) {
       .filter(product => items(product.supplierIds).includes(row.id)).map(product => product.id))),
       'Некорректный порядок товаров у «' + row.name + '».');
   }
+  const validTerms=t=>object(t)&&Object.keys(t).every(k=>['unit','orderUnit','unitsPerOrderMilli','additionalOrderUnits','minimumStock','maximumStock','manufacturer','documentIds','piecesPerPriceUnit'].includes(k))&&
+    validText(t.unit,24)&&validText(t.orderUnit,24)&&validText(t.manufacturer??'',100,true)&&!/[\r\n]/.test(t.manufacturer??'')&&
+    (t.additionalOrderUnits==null||Array.isArray(t.additionalOrderUnits)&&t.additionalOrderUnits.every(x=>validText(x,24)&&!/[\r\n]/.test(x)))&&
+    (t.documentIds==null||Array.isArray(t.documentIds)&&t.documentIds.every(id=>Number.isSafeInteger(id)&&id>0))&&
+    (t.piecesPerPriceUnit==null||Number.isInteger(t.piecesPerPriceUnit)&&t.piecesPerPriceUnit>0&&t.piecesPerPriceUnit<=1000000)&&
+    (t.unitsPerOrderMilli==null||orderUnitsOk(t.unitsPerOrderMilli)&&!equalUnit(t.unit,t.orderUnit))&&
+    [t.minimumStock,t.maximumStock].every(v=>v==null||numberOk(v))&&(t.minimumStock==null||t.maximumStock==null||t.maximumStock>=t.minimumStock);
   const sources = new Set();
   for (const row of db.products) {
     check(validText(row.name,100) && validText(row.unit ?? '',24,true) && validText(row.orderUnit,24,true) &&
@@ -832,9 +845,11 @@ function validate(db) {
         ([id,assigned]) => String(Number(id)) === id && items(row.supplierIds).includes(Number(id)) && ids(assigned,new Set(row.branchIds)))),
       'Проверь товар «' + row.name + '» и его связи.');
     if (row.sourceId != null) sources.add(row.sourceId);
+    check(row.supplierTerms==null||object(row.supplierTerms)&&Object.entries(row.supplierTerms).every(([id,t])=>
+      row.supplierIds.includes(Number(id))&&String(Number(id))===id&&validTerms(t)),'Проверь единицы и лимиты поставщика.');
     check(row.supplierOffers==null||object(row.supplierOffers)&&Object.entries(row.supplierOffers).every(([id,offers])=>
       row.supplierIds.includes(Number(id))&&String(Number(id))===id&&Array.isArray(offers)&&offers.length<=100&&
-      offers.every(offer=>object(offer)&&validText(offer.id,80)&&validText(offer.name,100)&&
+      offers.every(offer=>object(offer)&&(offer.terms==null||validTerms(offer.terms))&&validText(offer.id,80)&&validText(offer.name,100)&&
         validText(offer.manufacturer??'',100,true)&&validText(offer.batch??'',80,true)&&priceOk(offer)&&
         items(offer.documentIds).every(value=>Number.isSafeInteger(value)&&value>0)&&
         (offer.approxWeightMilli==null||orderUnitsOk(offer.approxWeightMilli)))&&
@@ -1647,7 +1662,7 @@ function matchesDeclaration(product, supplier, mode) {
   return ids.some(id=>{
     const linked=new Set(items(product.supplierOffers?.[id]).flatMap(offer=>items(offer.documentIds)));
     const has=db().catalog.declarations.some(doc=>documentType(doc)==='eaeu'&&
-      (doc.supplierId==null||doc.supplierId===id)&&(doc.productIds.includes(product.id)||linked.has(doc.id)));
+      (doc.supplierId==null||doc.supplierId===id)&&(docsFor(product,id).includes(doc.id)||linked.has(doc.id)));
     return mode==='yes'?has:!has;
   });
 }
@@ -1656,7 +1671,7 @@ function visibleRows() {
   const match=(...values)=>!query||norm(values.flat(Infinity).filter(Boolean).join(' ')).includes(query);
   return rowsFor(state.section).filter(row=>{
     switch(state.section){
-      case 'products':return matchesDeclaration(row,supplier,f.declaration)&&match(row.commonName,row.name,row.manufacturer,row.unit,row.id,row.analogGroup)&&(!branch||row.branchIds.includes(branch))&&
+      case 'products':return matchesDeclaration(row,supplier,f.declaration)&&match(row.commonName,row.name,row.manufacturer,row.unit,row.id,row.analogGroup,Object.values(row.supplierTerms??{}).map(t=>t.manufacturer),Object.values(row.supplierOffers??{}).flat().map(offerLabel))&&(!branch||row.branchIds.includes(branch))&&
         (!supplier||row.supplierIds.includes(supplier))&&(!warehouse||groupBy(warehouse)?.productIds.includes(row.id))&&
         ((!f.orderDay&&!f.deliveryDay)||(warehouse?[groupBy(warehouse)?.branchId]:branch?[branch]:row.branchIds).some(id=>db().matchesSchedule(row,id,f)))&&
         (!f.missing||({incomplete:!row.supplierIds.length||missingWarehouse(row),supplier:!row.supplierIds.length,
@@ -1956,12 +1971,44 @@ function editRecord(section,row) {
     declarations:editDeclaration,chats:editChat};
   return handlers[section](row);
 }
-function supplierOfferFields(supplier,previous=[]){
+function supplierTermFields(source={}) {
+  const maker=input(source.manufacturer||'',{maxLength:100});
+  const unit=input(source.unit||'шт',{maxLength:24}),order=input(source.orderUnit||'',{maxLength:24});
+  const factor=input(source.unitsPerOrderMilli==null?'':quantityText(source.unitsPerOrderMilli/1000),{inputMode:'decimal'});
+  const conversion=field('Количество в единице заказа',factor);
+  const extras=memo(items(source.additionalOrderUnits).join('\n'),2,{placeholder:'Одна единица на строку'});
+  const min=input(source.minimumStock??'',{inputMode:'decimal'}),max=input(source.maximumStock??'',{inputMode:'decimal'});
+  const pieces=input(source.piecesPerPriceUnit??'',{inputMode:'numeric'});
+  function toggle(){
+    conversion.hidden=!order.value.trim()||equalUnit(unit.value,order.value);
+    factor.placeholder='1 '+order.value+' = … '+unit.value;
+  }
+  unit.oninput=order.oninput=toggle;toggle();
+  function read(){
+    const base=textValue(unit.value,24,'Единица измерения');
+    const orderUnit=textValue(order.value,24,'Единица заказа',true)||base;
+    const unitsPerOrderMilli=equalUnit(base,orderUnit)?null:scaledValue(factor.value,3,1000000000,'Количество в единице заказа',true);
+    requireValue(unitsPerOrderMilli!==0,'Количество единиц должно быть положительным.');
+    const minimumStock=readQuantity(min.value),maximumStock=readQuantity(max.value);
+    const piecesPerPriceUnit=scaledValue(pieces.value,0,1000000,'Штук в упаковке с указанной ценой',true);
+    requireValue(piecesPerPriceUnit!==0,'Укажи положительное число штук в упаковке.');
+    requireValue(minimumStock==null||maximumStock==null||minimumStock<=maximumStock,'Минимум должен быть меньше или равен максимуму.');
+    return {manufacturer:textValue(maker.value,100,'Изготовитель',true),unit:base,orderUnit,unitsPerOrderMilli,minimumStock,maximumStock,piecesPerPriceUnit,
+      additionalOrderUnits:unique(extras.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean))
+        .map(value=>textValue(value,24,'Дополнительная единица'))};
+  }
+  return {read,view:el('div',{cls:'order-lines'},field('Изготовитель',maker),
+    pair(field('Единица измерения для расчёта',unit),field('Единица заказа',order)),conversion,
+    pair(field('Минимальный остаток',min),field('Максимальный остаток',max)),
+    field('Дополнительные единицы заказа · по одной на строке',extras),field('Штук в упаковке с указанной ценой',pieces))};
+}
+function supplierOfferFields(supplier,previous=[],defaults){
   const area=el('div',{cls:'order-lines'}),forms=[];
   const documents=db().catalog.declarations.filter(doc=>doc.supplierId==null||doc.supplierId===supplier)
-    .filter(doc=>doc.documentNumber||doc.internalNumber).map(doc=>[doc.id,documentTitle(doc)]);
+    .filter(doc=>documentType(doc)==='eaeu').map(doc=>[doc.id,documentTitle(doc)]);
   function add(offer=null){
-    const label=input(offer?.name??'',{maxLength:100}),maker=input(offer?.manufacturer??'',{maxLength:100});
+    const label=input(offer?.name??'',{maxLength:100});
+    const fields=supplierTermFields({...(offer?.terms??defaults),...(!offer||!offer.terms&&offer.approxWeightMilli?{unitsPerOrderMilli:null}:{}),manufacturer:offer?.manufacturer??''});
     const batch=input(offer?.batch??'',{maxLength:80});
     const price=input(offer?quantityText(preciseOf(offer)/10000):'',{inputMode:'decimal'});
     const weight=input(offer?.approxWeightMilli==null?'':quantityText(offer.approxWeightMilli/1000),{inputMode:'decimal',placeholder:'~12,5'});
@@ -1971,12 +2018,13 @@ function supplierOfferFields(supplier,previous=[]){
       const cost=scaledValue(price.value,4,9999999999900,'Цена варианта');
       const estimate=scaledValue(weight.value.trim().replace(/^~\s*/,''),3,1000000000,'Примерный вес ящика',true);
       requireValue(estimate!==0,'Укажи положительный примерный вес ящика.');
-      return {id,name:textValue(label.value,100,'Название варианта цены'),
-        manufacturer:textValue(maker.value,100,'Производитель',true),batch:textValue(batch.value,80,'Номер партии',true),
+      const terms=fields.read();
+      return {id,terms,name:textValue(label.value,100,'Название варианта поставки',true)||[terms.unitsPerOrderMilli?quantityText(terms.unitsPerOrderMilli/1000)+' '+terms.unit:null,estimate?'~'+quantityText(estimate/1000)+' кг':null,terms.orderUnit].filter(Boolean).join(' · '),
+        manufacturer:terms.manufacturer,batch:textValue(batch.value,80,'Номер партии',true),
         ...priceData(cost),documentIds:docs.values(),...(estimate!=null?{approxWeightMilli:estimate}:{})};
     }};
     const view=el('details',{cls:'subsection',open:!offer},el('summary',{},offer?offerLabel(offer):'Новый вариант поставки'),
-      pair(field('Название варианта цены',label),field('Производитель варианта',maker)),
+      field('Название варианта (необязательно)',label),fields.view,
       pair(field('Цена варианта за единицу товара',price),field('Номер партии (если есть)',batch)),
       field('Примерный вес ящика, кг (~)',weight),
       documents.length?el('details',{cls:'subsection'},el('summary',{},'Декларации'),docs.view):null,
@@ -1989,12 +2037,12 @@ function supplierOfferFields(supplier,previous=[]){
     values:()=>forms.map(form=>form.read())};
 }
 function editProduct(row,family=null) {
-  const common=input(row?.commonName??(family?.commonName||family?.name||''),{maxLength:100});
-  const name=input(row?.name??'',{maxLength:100}),maker=input(row?.manufacturer??'',{maxLength:100});
+  const name=input(row?.name??'',{maxLength:100});
+  const independentFields=supplierTermFields(row??{});
   const analogGroup=input(row?.analogGroup??'',{maxLength:100});
   const analogNote=input(row?.analogNote??'',{maxLength:180});
   const analogApproved=el('input',{type:'checkbox',checked:row?.analogApproved===true});
-  const pieces=input(row?.piecesPerPriceUnit??'',{inputMode:'numeric'});
+
   const groups=new Map(db().products.filter(row=>row.analogGroup).map(row=>[analogGroupKey(row.analogGroup),row.analogGroup]));
   const groupNames=el('datalist',{id:'analog-group-options'},[...groups.values()].sort(collator.compare).map(value=>el('option',{value})));
   analogGroup.setAttribute('list',groupNames.id);
@@ -2002,12 +2050,8 @@ function editProduct(row,family=null) {
     el('label',{cls:'toggle'},analogApproved,'Разрешить замену'));
   analogGroup.oninput=()=>{analogSettings.hidden=!analogGroup.value.trim();};
   analogGroup.oninput();
-  const unit=input(row?.unit||'шт',{maxLength:24}),order=input(row?.orderUnit??'',{maxLength:24});
-  const factor=input(row?.unitsPerOrderMilli==null?'':quantityText(row.unitsPerOrderMilli/1000),{inputMode:'decimal'});
-  const extras=memo(items(row?.additionalOrderUnits).join('\n'),2,{placeholder:'Одна единица на строку'});
-  const min=input(row?.minimumStock??'',{inputMode:'decimal'}),max=input(row?.maximumStock??'',{inputMode:'decimal'});
   const branchOpts=opts(db().branches),independent=checks(branchOpts,row?.branchIds??[],displayWarehouses);
-  const withoutSupplier=pane('Филиалы товара без поставщика',independent.view);
+  const withoutSupplier=pane('Товар без поставщика',independentFields.view,independent.view);
   const supplierSelect=select([['','Выбери поставщика']], '', {id:'product-supplier-select'});
   const links=new Map(),container=el('div',{cls:'order-lines'});
   const warehouseOptions=el('div',{cls:'warehouse-grid'}),selectedWarehouses=new Set();
@@ -2043,12 +2087,17 @@ function editProduct(row,family=null) {
   }
   function add(id,chosen,prices) {
     const branchPick=checks(branchOpts,chosen,displayWarehouses),price=memo(prices.map(value=>quantityText(value/10000)).join('\n'),2,{placeholder:'Например 20,4637'});
-    const offers=supplierOfferFields(id,db().offers(row??{},id));
+    const previous=row?.supplierIds?.includes(id)?termsFor(row,id):{unit:row?.unit||'шт'};
+    const fields=supplierTermFields(previous);
+    const documents=db().catalog.declarations.filter(d=>documentType(d)==='eaeu'&&(d.supplierId==null||d.supplierId===id));
+    const docs=checks(documents.map(d=>[d.id,documentTitle(d)]),row?docsFor(row,id):[]);
+    const offers=supplierOfferFields(id,db().offers(row??{},id),previous);
     const view=el('fieldset',{'data-product-supplier':id},el('legend',{},label(db().suppliers,id)),
-      pane('Связь с поставщиком',field('Цены за единицу · одна на строку',price),
+      pane('Основная поставка',field('Цена за единицу · одна на строку',price),fields.view,
+        el('details',{cls:'subsection'},el('summary',{},'Декларации поставщика'),docs.view),
         offers.view,el('strong',{},'Филиалы поставщика'),branchPick.view,
         btn('Убрать поставщика',()=>{links.delete(id);display();},'small danger')));
-    links.set(id,{view,branchPick,price,offers});
+    links.set(id,{view,branchPick,price,offers,fields,docs});
   }
   for(const id of row?.supplierIds??[])if(supplierBy(id))add(id,db().branchesFor(row,id),db().prices(row.id,id));
   supplierSelect.onchange=()=>{
@@ -2057,30 +2106,21 @@ function editProduct(row,family=null) {
   };
   display();
   dialog(row?'Редактировать товар':'Новый товар',[
-    field('Общее название (необязательно)',common),
-    pair(field('Наименование у поставщика',name),field('Производитель',maker)),
-    pair(field('Единица цены / хранения',unit),field('Единица заказа',order)),
-    pair(field('Единиц хранения в упаковке',factor),field('Дополнительные единицы заказа',extras)),
-    pair(field('Минимальный остаток',min),field('Максимальный остаток',max)),withoutSupplier,
+    field('Общее название товара',name),withoutSupplier,
     field('Добавить поставщика',supplierSelect),container,
-    pane('Аналоги',pair(field('Группа аналогов',analogGroup),field('Штук в упаковке с указанной ценой',pieces)),groupNames,analogSettings),
+    pane('Аналоги',field('Группа аналогов',analogGroup),groupNames,analogSettings),
     warehouseSection,
   ],()=>{
-    const base=textValue(unit.value,24,'Единица цены / хранения');
-    const orderUnit=textValue(order.value,24,'Единица заказа',true)||base;
-    const conversion=equalUnit(base,orderUnit)?null:scaledValue(factor.value,3,1000000000,'Единиц в упаковке',true);
-    requireValue(conversion!==0,'Количество единиц в упаковке должно быть положительным.');
-    const minimumStock=readQuantity(min.value),maximumStock=readQuantity(max.value);
+    const supplierTerms=Object.fromEntries([...links].map(([id,item])=>[id,{...item.fields.read(),documentIds:item.docs.values()}]));
+    const primary=links.size?supplierTerms[links.keys().next().value]:independentFields.read();
     const group=textValue(analogGroup.value,100,'Группа аналогов',true);
-    const piecesPerPriceUnit=scaledValue(pieces.value,0,1000000,'Штук в упаковке с указанной ценой',true);
-    requireValue(piecesPerPriceUnit!==0,'Укажи положительное число штук в упаковке.');
-    requireValue(minimumStock==null||maximumStock==null||minimumStock<=maximumStock,'Минимум должен быть меньше или равен максимуму.');
-    const value={name:textValue(name.value,100,'Наименование'),manufacturer:textValue(maker.value,100,'Производитель',true),
-      unit:base,orderUnit,unitsPerOrderMilli:conversion,minimumStock,maximumStock,
+    const value={...primary,supplierTerms,name:textValue(name.value,100,'Общее название товара'),
       analogGroup:group,analogNote:group?textValue(analogNote.value,180,'Условия замены',true):'',
-      analogApproved:!!group&&analogApproved.checked,piecesPerPriceUnit,
-      additionalOrderUnits:unique(extras.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean))
-        .map(value=>textValue(value,24,'Дополнительная единица'))};
+      analogApproved:!!group&&analogApproved.checked};
+    delete value.documentIds;
+    if(links.size>1&&row?.unit&&!equalUnit(value.unit,row.unit)){
+      value.unit=row.unit;value.orderUnit=row.unit;value.unitsPerOrderMilli=null;
+    }
     const prices=new Map([...links].map(([id,item])=>[id,parsePrices(item.price.value)]));
     value.supplierOffers=Object.fromEntries([...links].map(([id,item])=>[id,item.offers.values()]).filter(([,rows])=>rows.length));
     act('Товар сохранён',()=>{
@@ -2089,7 +2129,13 @@ function editProduct(row,family=null) {
       Object.assign(product,value);
       const familyId=family?.familyId??family?.id??product.familyId??product.id;
       product.familyId=familyId;
-      for(const item of db().products)if((item.familyId??item.id)===familyId)item.commonName=common.value.trim();
+      if(links.size){
+        const selected=new Set(Object.values(supplierTerms).flatMap(t=>t.documentIds));
+        for(const doc of db().catalog.declarations)if(documentType(doc)==='eaeu'){
+          if(selected.has(doc.id))doc.productIds=unique([...doc.productIds,product.id]);
+          else doc.productIds=without(doc.productIds,product.id);
+        }
+      }
       db().setProductLinks(product,new Map([...links].map(([id,item])=>[id,item.branchPick.values()])),independent.values());
       db().placeProductWarehouses(product,new Set(db().groups.filter(group=>
         selectedWarehouses.has(group.id)&&product.branchIds.includes(group.branchId)).map(group=>group.id)));
@@ -2295,10 +2341,10 @@ function showAnalogGroups(key=null){
 
   const products=sortNames(group.products);
   const quotes=product=>product.supplierIds.map(supplierId=>({supplier:supplierBy(supplierId),prices:[
-    ...db().prices(product.id,supplierId).map(price=>({price,name:''})),
-    ...db().offers(product,supplierId).map(offer=>({price:preciseOf(offer),name:offerLabel(offer)})),
+    ...db().prices(product.id,supplierId).map(price=>({price,name:'',terms:termsFor(product,supplierId)})),
+    ...db().offers(product,supplierId).map(offer=>({price:preciseOf(offer),name:offerLabel(offer),terms:termsFor(product,supplierId,offer)})),
   ]}));
-  const ranked=products.flatMap(product=>quotes(product).flatMap(({prices})=>prices.map(({price})=>analogPricePerPiece(product,price))))
+  const ranked=products.flatMap(product=>quotes(product).flatMap(({prices})=>prices.map(({price,terms})=>analogPricePerPiece(terms,price))))
     .filter(price=>price!=null);
   const best=ranked.reduce((lowest,price)=>lowest==null||price<lowest?price:lowest,null);
   const rows=products.map(product=>{
@@ -2309,9 +2355,9 @@ function showAnalogGroups(key=null){
       product.analogNote?muted(product.analogNote):null,
       suppliers.length?suppliers.map(({supplier,prices})=>el('div',{},
         el('strong',{},supplier?.name??'—'),
-        prices.length?prices.map(({price,name})=>{
-          const normalized=analogPricePerPiece(product,price);
-          const base=money(price)+' / '+(product.unit||'шт');
+        prices.length?prices.map(({price,name,terms})=>{
+          const normalized=analogPricePerPiece(terms,price);
+          const base=money(price)+' / '+(terms.unit||'шт');
           const detail=normalized==null?'Цена за штуку неизвестна':money(normalized)+' / шт';
           return el('div',{cls:'inline'},name?muted(name):null,el('span',{},base),detail===base?null:muted(detail),
             normalized!=null&&normalized===best?badge('Лучшая цена','good'):null);
@@ -2812,6 +2858,7 @@ function deleteRows(section,rows){
           case 'orders': db().catalog.orders=db().orders.filter(item=>item.id!==id);break;
           case 'declarations':
             requireValue(db().fullBackup,'Для удаления файла декларации нужна полная резервная копия.');
+            for(const product of db().products)syncDocumentLinks(product,row,false,false,true);
             db().catalog.declarations=db().catalog.declarations.filter(item=>item.id!==id);break;
           case 'roles':
             requireValue(!row.role&&!db().directory.some(item=>item.parent===id),'Сначала перемести дочерние роли и категории.');
@@ -2879,17 +2926,17 @@ function editOrder(row,receive=false,initialProduct=null){
     const offers=db().analogOffers(form.product,row.branchId);
     if(!offers.length)return null;
     return el('details',{cls:'subsection'},el('summary',{},'Аналоги · '+form.product.analogGroup),offers.map(({product,supplier})=>{
-      const quotes=[...db().prices(product.id,supplier.id).map(price=>({price,name:''})),
-        ...db().offers(product,supplier.id).map(offer=>({price:preciseOf(offer),name:offerLabel(offer)}))].map(({price,name})=>{
-        const normalized=analogPricePerPiece(product,price);
-        return (name?name+' · ':'')+money(price)+' / '+(product.unit||'шт')+' · '+(normalized==null?'Цена за штуку неизвестна':money(normalized)+' / шт');
+      const quotes=[...db().prices(product.id,supplier.id).map(price=>({price,name:'',terms:termsFor(product,supplier.id)})),
+        ...db().offers(product,supplier.id).map(offer=>({price:preciseOf(offer),name:offerLabel(offer),terms:termsFor(product,supplier.id,offer)}))].map(({price,name,terms})=>{
+        const normalized=analogPricePerPiece(terms,price);
+        return (name?name+' · ':'')+money(price)+' / '+(terms.unit||'шт')+' · '+(normalized==null?'Цена за штуку неизвестна':money(normalized)+' / шт');
       });
       const info=el('div',{cls:'row-card'},el('strong',{},product.name),muted(supplier.name),
         product.analogNote?muted(product.analogNote):null,quotes.map(muted));
       if(!form.product.analogApproved||!product.analogApproved){
         info.append(muted('Требуется проверка перед заменой'));
       }else if(draftKey){
-        const units=productOrderUnits(product);
+        const units=productOrderUnits(termsFor(product,supplier.id));
         const quantity=input('',{inputMode:'decimal'}),unit=select(units.map(value=>[value,value]));
         const amount=el('div',{cls:'order-lines',hidden:true},pair(field('Итоговое количество аналога',quantity),field('Единица заказа',unit)),
           btn('Перенести в заявку',()=>{
@@ -2925,9 +2972,12 @@ function editOrder(row,receive=false,initialProduct=null){
   }
   for(const id of all){
     const old=existing.get(id),product=dueById.get(id)??productBy(id),title=old?.name??product.name;
-    const base=product?.unit||old?.unit||'шт';
-    const units=old?[old.orderUnit]:productOrderUnits(product);
     const saved=draft?.lines.get(id);
+    const options=product?db().offers(product,row.supplierId):[];
+    const initial=saved?.offer??(product?.supplierTerms?.[row.supplierId]?'':options[0]?.id??'');
+    const defaults=termsFor(product,row.supplierId,options.find(o=>o.id===initial));
+    let base=old?.unit||defaults.unit||'шт';
+    const units=old?[old.orderUnit]:productOrderUnits(defaults);
     const quotePrices=db().prices(id,row.supplierId);
     const quantity=input(old?quantityText(old.quantityMilli/1000):saved?.quantity??'',{inputMode:'decimal','aria-label':'Количество · '+title});
     const selectedUnit=units.includes(saved?.unit)?saved.unit:units[0];
@@ -2937,8 +2987,8 @@ function editOrder(row,receive=false,initialProduct=null){
       old?oldPrice??'':quotePrices.includes(Number(saved?.price))?saved.price:quotePrices[0]??'',{disabled:!!old,'aria-label':'Цена · '+title});
     const offers=product?db().offers(product,row.supplierId):[];
     const offer=select(old?[[old.offerId??'',[old.manufacturer,old.offerName,old.batchName].filter(Boolean).join(' · ')]]:
-      [['','Цена из карточки'],...offers.map(item=>[item.id,offerLabel(item)])],
-      old?old.offerId??'':saved?.offer??offers[0]?.id??'',{disabled:!!old,'aria-label':'Вариант поставки · '+title});
+      [['',['Основная поставка',termsFor(product,row.supplierId).manufacturer].filter(Boolean).join(' · ')],...offers.map(item=>[item.id,offerLabel(item)])],
+      old?old.offerId??'':initial,{disabled:!!old,'aria-label':'Вариант поставки · '+title});
     const offerInfo=el('small',{cls:'muted'});
     const choices=db().groups.filter(group=>group.branchId===row.branchId&&group.productIds.includes(id));
     const prior=old?.receipt;
@@ -2952,7 +3002,7 @@ function editOrder(row,receive=false,initialProduct=null){
       .map(group=>quantityText(group.stock[id].quantity)+' '+group.stock[id].unit+' · '+group.name).join(', ');
     const block=el('div',{cls:'order-line','data-order-line':id},el('div',{cls:'order-grid'},
       el('div',{},el('strong',{cls:'cell-title'},title),stored?el('small',{cls:'cell-detail'},'Остаток '+stored):null),quantity,unit,price),
-      offers.length||old?.offerId?pair(field('Производитель и вариант цены',offer),offerInfo):null,calculated,receiptArea);
+      offers.length||old?.offerId||product?.supplierTerms?.[row.supplierId]?pair(field('Изготовитель и вариант поставки',offer),offerInfo):null,calculated,receiptArea);
     const form={id,old,product,title,quantity,unit,price,offer,group,actual,prior,block};
     if (product) {
       const analogs=analogsFor(form);
@@ -2963,12 +3013,18 @@ function editOrder(row,receive=false,initialProduct=null){
       if(new Set(comparisons.map(item=>item.supplierId)).size>1){
         block.append(el('details',{cls:'subsection'},el('summary',{},'Сравнить цены поставщиков'),
           comparisons.map((item,index)=>fact(label(db().suppliers,item.supplierId),
-            money(item.value)+' / '+base+(index===0?' · лучшая цена':'')))));
+            money(item.value)+' / '+termsFor(product,item.supplierId).unit+(index===0&&new Set(comparisons.map(c=>norm(termsFor(product,c.supplierId).unit))).size===1?' · лучшая цена':'')))));
       }
     }
+    offer.addEventListener('change',()=>{
+      if(old)return;
+      const terms=termsFor(product,row.supplierId,offers.find(item=>item.id===offer.value));
+      base=terms.unit||'шт';
+      unit.replaceChildren(...productOrderUnits(terms).map(value=>el('option',{value},value)));
+    });
     function refresh(){
       const selected=offers.find(item=>item.id===offer.value);
-      const documents=old?.declarationNumbers??items(selected?.documentIds).flatMap(documentId=>{
+      const documents=old?.declarationNumbers??(old?[]:selected?items(selected.documentIds):docsFor(product,row.supplierId)).flatMap(documentId=>{
         const doc=db().catalog.declarations.find(item=>item.id===documentId);
         return doc?[documentTitle(doc)]:[];
       });
@@ -3004,7 +3060,7 @@ function editOrder(row,receive=false,initialProduct=null){
   dialog(receive?'Оприходовать заявку':row.id?'Изменить заявку':'Составить заявку',[
     fact('Филиал',row.branchName),fact('Поставщик',row.supplierName),field('Поставка',date),
     el('div',{cls:'inline'},
-      btn('Скопировать список товаров',()=>copyText(forms.map(form=>form.title+' — '+(form.product?.unit||form.old?.unit||'шт')).join('\n')),'small',{disabled:!forms.length}),
+      btn('Скопировать список товаров',()=>copyText(forms.map(form=>form.title+' — '+(form.old?.unit||termsFor(form.product,row.supplierId,db().offers(form.product,row.supplierId).find(o=>o.id===form.offer.value)).unit||'шт')).join('\n')),'small',{disabled:!forms.length}),
       btn('Скопировать остатки',()=>copyText(orderStockText(row,all)),'small',{disabled:!forms.length})),
     query,list,total,
     ...(!forms.length?[muted('В этой связке пока нет товаров.')]:[]),
@@ -3084,7 +3140,7 @@ const DOCUMENT_TYPES={
   specification:['Спецификации','Спецификация'],
 };
 const DOCUMENT_DETAILS={
-  productType:'Тип продукции',manufacturerName:'Производитель',originCountry:'Страна происхождения',
+  productType:'Тип продукции',manufacturerName:'Изготовитель',originCountry:'Страна происхождения',
   productDescription:'Описание продукции',technicalRegulations:'Технические регламенты',registrationDate:'Дата регистрации',
   issueDate:'Дата выдачи',qrUrl:'Ссылка QR',recipientName:'Получатель',batchDetails:'Партия',quantityPlaces:'Количество мест',
   netWeight:'Масса нетто',receiptDate:'Дата поступления',receiptReference:'Номер прихода',supplierNameHint:'Поставщик в источнике',
@@ -3194,6 +3250,16 @@ async function importDocuments(file) {
   }catch(error){notice(error.message,true);}
 }
 
+function syncDocumentLinks(product,doc,linked,attach=false,deleted=false){
+  for(const [key,t] of Object.entries(product.supplierTerms??{})){
+    if(!t.documentIds)continue;
+    if(!linked||doc.supplierId!=null&&Number(key)!==doc.supplierId)t.documentIds=without(t.documentIds,doc.id);
+    else if(attach)t.documentIds=unique([...t.documentIds,doc.id]);
+  }
+  for(const [key,offers] of Object.entries(product.supplierOffers??{}))
+    if(deleted||doc.supplierId!=null&&Number(key)!==doc.supplierId)
+      for(const offer of offers)offer.documentIds=without(items(offer.documentIds),doc.id);
+}
 function editDeclaration(row, initialProduct=null) {
   const visibleType=state.filters.declarations?.documentType;
   const type=select(Object.entries(DOCUMENT_TYPES).map(([id,[title]])=>[id,title]),
@@ -3262,7 +3328,9 @@ function editDeclaration(row, initialProduct=null) {
     act('Документ сохранён',()=>{
       const document=row??{id:db().id()};
       if(!row)db().catalog.declarations.push(document);
+      const previous=items(document.productIds),changed=document.supplierId!==values.supplierId||documentType(document)!==values.documentType;
       Object.assign(document,values);delete document.file;delete document.productId;
+      for(const product of db().products)syncDocumentLinks(product,document,documentType(document)==='eaeu'&&productIds.includes(product.id),changed||!previous.includes(product.id));
       for(const item of added)db().files[item.record.storageKey]=item.base64;
       if(state.section==='declarations') {
         state.focus=document.id;
@@ -3283,7 +3351,7 @@ function linkProductDocuments(product) {
     const ids=new Set(pick.values());
     requireValue(ids.size,'Отметь документ.');
     act('Документы прикреплены',()=>{
-      for(const row of options)if(ids.has(row.id))row.productIds.push(product.id);
+      for(const row of options)if(ids.has(row.id)){row.productIds.push(product.id);if(documentType(row)==='eaeu')syncDocumentLinks(product,row,true,true);}
     });
   }:null,{submit:'Прикрепить'});
 }
@@ -3308,7 +3376,7 @@ function documentFileView(file) {
 
 function documentView(row) {
   const products=documentProducts(row);
-  const linked=row.productIds.map(productBy).filter(Boolean),linkedNames=new Set(linked.map(product=>product.name));
+  const linked=db().products.filter(p=>row.productIds.includes(p.id)||Object.values(p.supplierOffers??{}).flat().some(o=>o.documentIds?.includes(row.id))),linkedNames=new Set(linked.map(product=>product.name));
   return [
     fact('Вид',DOCUMENT_TYPES[documentType(row)][1]),fact('Номер документа',row.documentNumber||'—'),
     fact('Внутренний номер',row.internalNumber||'—'),fact('Действует с',documentDay(row.startDate)),
@@ -3327,6 +3395,11 @@ function documentView(row) {
 
 
 'use strict';
+function termInfo(t){return el('div',{},fact('Изготовитель',t.manufacturer||'—'),
+  fact('Единица расчёта',t.unit),fact('Единица заказа',t.orderUnit||t.unit),
+  t.unitsPerOrderMilli?fact('Количество',quantityText(t.unitsPerOrderMilli/1000)+' '+t.unit):null,
+  fact('Минимум / максимум',quantityText(t.minimumStock)+' / '+quantityText(t.maximumStock)),
+  muted(items(t.additionalOrderUnits).join(' · ')));}
 function details(section,row){
   switch(section){
     case 'products':{
@@ -3335,23 +3408,24 @@ function details(section,row){
       const activeBranches=db().branches.filter(branch=>row.branchIds.includes(branch.id));
       return [
         pane(row.commonName||row.name,
-          btn('Добавить другого поставщика',()=>editProduct(null,row),'small'),
+          btn('Добавить другого поставщика',()=>editProduct(row),'small'),
           ...db().products.filter(p=>p.id!==row.id&&(p.familyId??p.id)===(row.familyId??row.id)).map(p=>btn(p.name,()=>editProduct(p),'small'))),
         pane('Документы',
           namesOrDash(documents,'declarations',documentTitle),
-          btn('Прикрепить документ',()=>linkProductDocuments(row),'small')),
-        fact('Производитель',row.manufacturer||'—'),fact('Единица цены',row.unit||'шт'),fact('Единица заказа',row.orderUnit||row.unit||'шт'),
+          row.supplierIds.length?null:btn('Прикрепить документ',()=>linkProductDocuments(row),'small')),
+        ...(row.supplierIds.length?[]:[fact('Изготовитель',row.manufacturer||'—'),fact('Единица цены',row.unit||'шт'),fact('Единица заказа',row.orderUnit||row.unit||'шт'),
         fact('Единиц в упаковке',row.unitsPerOrderMilli==null?'—':quantityText(row.unitsPerOrderMilli/1000)+' '+row.unit),
-        fact('Дополнительные единицы',items(row.additionalOrderUnits).join(', ')||'—'),
+        fact('Дополнительные единицы',items(row.additionalOrderUnits).join(', ')||'—')]),
         ...(row.analogGroup?[pane(row.analogGroup,
           fact('Замена',row.analogApproved?'Разрешена':'Требуется проверка'),
           row.analogNote?muted(row.analogNote):null,
           btn('Открыть группу аналогов',()=>showAnalogGroups(analogGroupKey(row.analogGroup)),'small'))]:[]),
-        fact('Минимум / максимум',quantityText(row.minimumStock)+' / '+quantityText(row.maximumStock)),
+        ...(row.supplierIds.length?[]:[fact('Минимум / максимум',quantityText(row.minimumStock)+' / '+quantityText(row.maximumStock))]),
         ...row.supplierIds.map(id=>pane(label(db().suppliers,id),fact('Филиалы',names(db().branchesFor(row,id),db().branches)||'—'),
-          fact('Цены',db().prices(row.id,id).map(money).join(' · ')||'—'),
+          fact('Цены',db().prices(row.id,id).map(money).join(' · ')||'—'),termInfo(termsFor(row,id)),
+          docsFor(row,id).map(d=>db().catalog.declarations.find(x=>x.id===d)).filter(Boolean).map(d=>showLink('declarations',d.id,documentTitle(d))),
           db().offers(row,id).map(offer=>el('div',{cls:'row-card'},el('strong',{},offerLabel(offer)),
-            muted(money(preciseOf(offer))+' / '+row.unit+(offer.approxWeightMilli==null?'':' · ~'+quantityText(offer.approxWeightMilli/1000)+' кг / ящик')),
+            termInfo(termsFor(row,id,offer)),muted(money(preciseOf(offer))+' / '+termsFor(row,id,offer).unit+(offer.approxWeightMilli==null?'':' · ~'+quantityText(offer.approxWeightMilli/1000)+' кг / ящик')),
             items(offer.documentIds).flatMap(id=>{
               const document=db().catalog.declarations.find(doc=>doc.id===id);
               return document?[showLink('declarations',id,documentTitle(document))]:[];

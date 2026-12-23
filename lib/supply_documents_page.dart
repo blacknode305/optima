@@ -42,7 +42,11 @@ List<String> _documentProducts(
   SupplyDeclaration document,
 ) => {
   for (final product in catalog.products)
-    if (document.productIds.contains(product.id)) product.name,
+    if (document.productIds.contains(product.id) ||
+        product.supplierOffers.values
+            .expand((o) => o)
+            .any((o) => o.documentIds.contains(document.id)))
+      product.name,
   ...document.productNames,
 }.toList();
 

@@ -191,6 +191,104 @@ Future<void> _closeOrder(WidgetTester tester) =>
     _tap(tester, find.byTooltip('Закрыть'));
 
 void main() {
+  test('A shared product keeps measurements, prices and declarations by supplier and option', () async {
+    final store = _store(multiple: true);
+    const actor = Role.development;
+    Json terms(String maker, String unit, String order, int factor, int doc) =>
+        {
+          'unit': unit,
+          'orderUnit': order,
+          'manufacturer': maker,
+          'additionalOrderUnits': ['палета'],
+          'minimumStock': 5,
+          'maximumStock': 20,
+          'unitsPerOrderMilli': factor,
+          'documentIds': [doc],
+        };
+    await store.saveSupplyProduct(
+      actor,
+      id: 3,
+      name: 'Мука',
+      unit: 'кг',
+      orderUnit: 'ящ',
+      supplierIds: {2, 9},
+      branchIds: {1},
+      supplierPrices: {
+        2: SupplyUnitPrice.parse('20')!,
+        9: SupplyUnitPrice.parse('30')!,
+      },
+      supplierTerms: {
+        '2': terms('A', 'кг', 'ящ', 12000, 51),
+        '9': terms('B', 'шт', 'кор', 10000, 52),
+      },
+      supplierOffers: {
+        2: [
+          SupplySupplierOffer(
+            id: 'alt',
+            name: '5 кг',
+            manufacturer: 'C',
+            batch: '',
+            documentIds: [53],
+            price: SupplyUnitPrice.parse('25'),
+            terms: terms('C', 'кг', 'меш', 5000, 53),
+          ),
+        ],
+      },
+    );
+    SupplyProduct item() =>
+        store.supplyCatalog(actor).products.firstWhere((p) => p.id == 3);
+    void verify() {
+      for (final (s, o, price, u, maker, doc) in [
+        (2, null, 48000, 'ящ', 'A', 'a'),
+        (9, null, 60000, 'кор', 'B', 'b'),
+        (2, 'alt', 25000, 'меш', 'C', 'c'),
+      ]) {
+        final line = supplyOrderLineForInput(
+          item(),
+          SupplyOrderInput(productId: 3, quantityMilli: 2000, offerId: o),
+          supplierId: s,
+          documentNumbers: {51: 'a', 52: 'b', 53: 'c'},
+        );
+        if (line.amountMinorUnits != price ||
+            line.orderUnit != u ||
+            line.manufacturer != maker ||
+            line.declarationNumbers.single != doc)
+          throw StateError(
+            'bad $s $o ${line.amountMinorUnits} ${line.orderUnit} ${line.manufacturer} ${line.declarationNumbers}',
+          );
+      }
+    }
+
+    verify();
+
+    final source = await store.databaseEditorJson(actor);
+    await store.applyDatabaseEditorJson(actor, source);
+    verify();
+
+    expect(
+      store
+          .supplyCatalog(actor)
+          .storageGroups
+          .firstWhere((g) => g.id == 5)
+          .stock[3]
+          ?.quantity,
+      12,
+    );
+    await store.saveSupplyDeclaration(
+      actor,
+      productIds: {3},
+      supplierId: 9,
+      organization: 'B',
+      documentNumber: 'Новая',
+    );
+    final docs = store.supplyCatalog(actor).declarations.toList();
+    expect(item().matchesDeclarationFilter(docs, 9, 1), isTrue);
+    expect(item().matchesDeclarationFilter(docs, 2, 1), isFalse);
+    final doc = docs.firstWhere((d) => d.documentNumber == 'Новая');
+    await store.deleteSupplyDocument(actor, doc.id);
+    expect(item().termsFor(9)!['documentIds'], isNot(contains(doc.id)));
+  });
+
   testWidgets('Warehouse inline count moves on Enter and saves zero on blur', (
     tester,
   ) async {
@@ -469,10 +567,10 @@ void main() {
       await _tap(tester, edit);
       final factor = find.widgetWithText(
         TextFormField,
-        'Количество в упаковке',
+        'Количество в единице заказа',
       );
       await tester.enterText(
-        find.widgetWithText(TextFormField, 'Производитель'),
+        find.widgetWithText(TextFormField, 'Изготовитель'),
         'Комус Упаковка',
       );
       await tester.enterText(
@@ -490,8 +588,11 @@ void main() {
       );
       await tester.enterText(extraUnits, 'ящик\nпакет');
       await _tap(tester, find.text('Сохранить'));
-      expect(find.text('1 мешок = 12,5 кг'), findsOneWidget);
-      expect(find.text('Производитель: Комус Упаковка'), findsOneWidget);
+      expect(find.textContaining('1 мешок = 12,5 кг'), findsOneWidget);
+      expect(
+        find.textContaining('Изготовитель: Комус Упаковка'),
+        findsOneWidget,
+      );
 
       final json = await store.databaseEditorJson(_actor);
       await store.applyDatabaseEditorJson(_actor, json);
@@ -525,9 +626,9 @@ void main() {
       await store.confirmSupplyOrder(Role.supply, operatorDraft);
 
       await _tap(tester, edit);
-      expect(tester.widget<TextFormField>(factor).controller?.text, '12.5');
+      expect(tester.widget<TextFormField>(factor).initialValue, '12.5');
       expect(
-        tester.widget<TextFormField>(extraUnits).controller?.text,
+        tester.widget<TextFormField>(extraUnits).initialValue,
         'ящик\nпакет',
       );
       await tester.enterText(factor, '10');
@@ -681,7 +782,13 @@ void main() {
       expect(selected(market, 'Сарань'), isFalse);
       await _tap(tester, toggleMarket);
       await tester.enterText(
-        find.descendant(of: market, matching: find.byType(TextFormField)),
+        find.descendant(
+          of: market,
+          matching: find.widgetWithText(
+            TextFormField,
+            'Цена за единицу измерения',
+          ),
+        ),
         '20.463',
       );
       await _tap(
@@ -689,11 +796,25 @@ void main() {
         find.descendant(of: market, matching: find.byTooltip('Добавить цену')),
       );
       await tester.enterText(
-        find.descendant(of: market, matching: find.byType(TextFormField)).last,
+        find
+            .descendant(
+              of: market,
+              matching: find.widgetWithText(
+                TextFormField,
+                'Цена за единицу измерения',
+              ),
+            )
+            .last,
         '22,5',
       );
       await tester.enterText(
-        find.descendant(of: north, matching: find.byType(TextFormField)),
+        find.descendant(
+          of: north,
+          matching: find.widgetWithText(
+            TextFormField,
+            'Цена за единицу измерения',
+          ),
+        ),
         '110,5427',
       );
       await _tap(

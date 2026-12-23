@@ -131,6 +131,37 @@ class SupplyDocumentBatch {
   int get count => _rows.length;
 }
 
+// Keep explicit supplier choices when unrelated document properties change.
+void _syncTermDocument(
+  Json product,
+  int id,
+  int? supplier, {
+  required bool linked,
+  bool attach = false,
+  bool deleted = false,
+}) {
+  for (final e
+      in (product['supplierTerms'] as Json? ?? <String, dynamic>{}).entries) {
+    final t = e.value as Json;
+    if (t['documentIds'] == null) continue;
+    final ids = (t['documentIds'] as List).cast<int>().toSet();
+    if (!linked || supplier != null && e.key != '$supplier') {
+      ids.remove(id);
+    } else if (attach) {
+      ids.add(id);
+    }
+    t['documentIds'] = ids.toList();
+  }
+  for (final e
+      in (product['supplierOffers'] as Json? ?? <String, dynamic>{}).entries) {
+    if (deleted || supplier != null && e.key != '$supplier') {
+      for (final offer in (e.value as List).cast<Json>()) {
+        (offer['documentIds'] as List?)?.remove(id);
+      }
+    }
+  }
+}
+
 extension OptimaSupplyDocuments on OptimaStore {
   Future<void> linkProductToSupplyDocuments(
     Role actor,
@@ -161,6 +192,14 @@ extension OptimaSupplyDocuments on OptimaStore {
           productId,
         }.toList();
         document.remove('productId');
+        if ((document['documentType'] ?? 'eaeu') == 'eaeu')
+          _syncTermDocument(
+            product,
+            id,
+            document['supplierId'] as int?,
+            linked: true,
+            attach: true,
+          );
       }
     });
   }
@@ -173,6 +212,9 @@ extension OptimaSupplyDocuments on OptimaStore {
       final index = records.indexWhere((row) => row['id'] == id);
       if (index < 0) throw _missingSupplyReference;
       final record = records.removeAt(index);
+      for (final product in _catalogRecords(draft, 'products')) {
+        _syncTermDocument(product, id, null, linked: false, deleted: true);
+      }
       removed = OptimaStore._unreferenced(
         draft,
         _supplyDocumentAttachmentRecords(record)

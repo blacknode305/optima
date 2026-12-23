@@ -303,6 +303,40 @@ class DatabaseUpgradeResult {
   final int pendingSchedules;
 }
 
+// Per-supplier and per-option measurements. Never merge unvalidated keys into a product.
+const _termKeys = {
+  'unit',
+  'orderUnit',
+  'unitsPerOrderMilli',
+  'additionalOrderUnits',
+  'minimumStock',
+  'maximumStock',
+  'manufacturer',
+  'documentIds',
+  'piecesPerPriceUnit',
+};
+bool _validTerms(Object? row) =>
+    row is Json &&
+    row.keys.every(_termKeys.contains) &&
+    _validText(row['unit'], 24) &&
+    _validText(row['orderUnit'], 24) &&
+    _validManufacturer(row['manufacturer'] ?? '') &&
+    _validAdditionalOrderUnits(row['additionalOrderUnits'] ?? []) &&
+    _validStockLimits(row['minimumStock'], row['maximumStock']) &&
+    _validProductAnalogs('', '', false, row['piecesPerPriceUnit']) &&
+    (row['unitsPerOrderMilli'] == null ||
+        (_orderQuantity(row['unitsPerOrderMilli']) &&
+            !sameSupplyOrderUnit(row['unit'], row['orderUnit']))) &&
+    (row['documentIds'] == null ||
+        (row['documentIds'] is List &&
+            (row['documentIds'] as List).every((id) => id is int && id > 0)));
+bool _validSupplierTerms(Object? map, Set<int> ids) =>
+    map == null ||
+    map is Json &&
+        map.entries.every(
+          (e) => ids.any((id) => '$id' == e.key) && _validTerms(e.value),
+        );
+
 class SupplySupplierOffer {
   const SupplySupplierOffer({
     required this.id,
@@ -311,12 +345,14 @@ class SupplySupplierOffer {
     required this.batch,
     required this.documentIds,
     this.price,
+    this.terms,
     this.approxWeightMilli,
   });
 
   final String id, name, manufacturer, batch;
   final List<int> documentIds;
   final SupplyUnitPrice? price;
+  final Json? terms;
   final int? approxWeightMilli;
 
   String get label =>
@@ -328,6 +364,7 @@ class SupplySupplierOffer {
     'manufacturer': manufacturer,
     'batch': batch,
     'documentIds': documentIds,
+    if (terms != null) 'terms': terms,
     if (!hidePrice && price != null) ...price!._toJson('minorUnits'),
     if (approxWeightMilli != null) 'approxWeightMilli': approxWeightMilli,
   };
@@ -337,6 +374,7 @@ class SupplySupplierOffer {
     bool allowHiddenPrice = false,
   }) {
     if (value is! Json ||
+        (value['terms'] != null && !_validTerms(value['terms'])) ||
         !_validText(value['id'], 80) ||
         !_validText(value['name'], 100) ||
         !_validManufacturer(value['manufacturer'] ?? '') ||
@@ -355,6 +393,7 @@ class SupplySupplierOffer {
       name: value['name'] as String,
       manufacturer: value['manufacturer'] as String? ?? '',
       batch: value['batch'] as String? ?? '',
+      terms: value['terms'] as Json?,
       documentIds: docs.cast<int>().toSet().toList(),
       price: price,
       approxWeightMilli: value['approxWeightMilli'] as int?,
@@ -367,7 +406,8 @@ class SupplyProduct {
     Json data, {
     this.supplierPrices = const {},
     this.supplierAdditionalPrices = const {},
-  }) : id = data['id'] as int,
+  }) : _row = data,
+       id = data['id'] as int,
        name = data['name'] as String,
        commonName = data['commonName'] as String? ?? '',
        familyId = data['familyId'] as int? ?? data['id'] as int,
@@ -432,7 +472,8 @@ class SupplyProduct {
         (doc) =>
             doc.type == SupplyDocumentType.eaeu &&
             (doc.supplierId == null || doc.supplierId == id) &&
-            (doc.productIds.contains(this.id) ||
+            (((termsFor(id)?['documentIds'] as List?)?.contains(doc.id) ??
+                    doc.productIds.contains(this.id)) ||
                 offersForSupplier(id)
                     .any((offer) => offer.documentIds.contains(doc.id))),
       );
@@ -452,6 +493,38 @@ class SupplyProduct {
   final List<String> additionalOrderUnits;
   final String? sourceId;
   final Set<int> supplierIds;
+  final Json _row;
+  Json? termsFor(int supplierId) =>
+      (_row['supplierTerms'] as Json?)?['$supplierId'] as Json?;
+  Json get defaultTerms => {
+    'unit': supplyPriceUnit(this),
+    'orderUnit': supplyOrderUnit(this),
+    'manufacturer': manufacturer,
+    'additionalOrderUnits': additionalOrderUnits,
+    'unitsPerOrderMilli': unitsPerOrderMilli,
+    'minimumStock': minimumStock,
+    'maximumStock': maximumStock,
+    'piecesPerPriceUnit': piecesPerPriceUnit,
+  };
+  SupplyProduct forSupplier(int supplierId, [String? offerId]) {
+    final offer = offerId == null
+        ? null
+        : offersForSupplier(supplierId)
+              .where((o) => o.id == offerId)
+              .firstOrNull;
+    final terms = offer?.terms ?? termsFor(supplierId);
+    if (terms == null) return this;
+    return SupplyProduct.fromJson(
+      {
+        ..._row,
+        for (final key in _termKeys)
+          if (key != 'documentIds') key: terms[key],
+      },
+      supplierPrices: supplierPrices,
+      supplierAdditionalPrices: supplierAdditionalPrices,
+    );
+  }
+
   final Map<int, List<SupplySupplierOffer>> supplierOffers;
   final Map<int, Set<int>> supplierBranchIds;
   final Map<int, SupplyUnitPrice> supplierPrices;
@@ -775,58 +848,75 @@ extension OptimaSupplyCatalog on OptimaStore {
     if (actor != Role.development && !supplyRoles.contains(actor)) return [];
     final products = {
       for (final row in _catalogRecords(_state, 'products'))
-        if (row['minimumStock'] is num)
+        if (row['minimumStock'] != null ||
+            row['supplierTerms'] != null ||
+            row['supplierOffers'] != null)
           row['id'] as int: SupplyProduct.fromJson(row),
     };
-    if (products.isEmpty) return [];
-    final branches = {
-      for (final branch in supplyBranches(actor)) branch.id: branch.name,
+    final suppliers = {
+      for (final s in _catalogRecords(_state, 'suppliers')) s['id']: s['name'],
     };
-    final totals = <(int, int), num>{};
-    final unknown = <(int, int)>{};
+    final branches = {for (final b in supplyBranches(actor)) b.id: b.name};
+    final stocks = <(int, int), List<SupplyStorageStock>>{};
     for (final group in _catalogRecords(_state, 'storageGroups')) {
       final branch = group['branchId'];
       if (branch is! int || !branches.containsKey(branch)) continue;
-      for (final entry in (group['stock'] as Json).entries) {
-        final product = products[int.tryParse(entry.key)];
-        if (product == null) continue;
-        final stock = SupplyStorageStock.fromJson(entry.value as Json);
-        final quantity = stock.quantity;
-        if (quantity == null) continue;
-        final key = (branch, product.id);
-        final num inBaseUnit;
-        if (quantity == 0 ||
-            sameSupplyOrderUnit(stock.unit, supplyPriceUnit(product))) {
-          inBaseUnit = quantity;
-        } else if (sameSupplyOrderUnit(stock.unit, supplyOrderUnit(product)) &&
-            product.unitsPerOrderMilli != null) {
-          inBaseUnit = quantity * product.unitsPerOrderMilli! / 1000;
-        } else {
-          unknown.add(key);
-          continue;
-        }
-        totals.update(
-          key,
-          (total) => total + inBaseUnit,
-          ifAbsent: () => inBaseUnit,
-        );
+      for (final e in (group['stock'] as Json).entries) {
+        final id = int.tryParse(e.key);
+        if (id == null || !products.containsKey(id)) continue;
+        final stock = SupplyStorageStock.fromJson(e.value as Json);
+        if (stock.quantity != null)
+          stocks.putIfAbsent((branch, id), () => []).add(stock);
       }
     }
     final shortages = <SupplyStockShortage>[];
-    for (final entry in totals.entries) {
-      final key = entry.key;
-      final product = products[key.$2]!;
-      if (unknown.contains(key) || entry.value > product.minimumStock!)
-        continue;
-      shortages.add((
-        branchId: key.$1,
-        branchName: branches[key.$1]!,
-        productName: product.name,
-        unit: supplyPriceUnit(product),
-        quantity: entry.value,
-        minimum: product.minimumStock!,
-        maximum: product.maximumStock,
-      ));
+    for (final entry in stocks.entries) {
+      final (branch, id) = entry.key;
+      final product = products[id]!;
+      void evaluate(SupplyProduct p, String suffix) {
+        if (p.minimumStock == null) return;
+        num total = 0;
+        for (final stock in entry.value) {
+          final q = stock.quantity!;
+          if (q == 0 || sameSupplyOrderUnit(stock.unit, supplyPriceUnit(p)))
+            total += q;
+          else if (sameSupplyOrderUnit(stock.unit, supplyOrderUnit(p)) &&
+              p.unitsPerOrderMilli != null) {
+            total += q * p.unitsPerOrderMilli! / 1000;
+          } else {
+            return;
+          }
+        }
+        if (total <= p.minimumStock!)
+          shortages.add((
+            branchId: branch,
+            branchName: branches[branch]!,
+            productName: p.name + suffix,
+            unit: supplyPriceUnit(p),
+            quantity: total,
+            minimum: p.minimumStock!,
+            maximum: p.maximumStock,
+          ));
+      }
+
+      final scoped = product.supplierIds.any(
+        (s) => product.termsFor(s) != null,
+      );
+      if (!scoped) {
+        evaluate(product, '');
+      }
+      for (final supplier in product.supplierIds) {
+        if (!supplyProductCanOrder(product, supplier, branch)) continue;
+        final suffix = ' · ${suppliers[supplier]}';
+        if (scoped) evaluate(product.forSupplier(supplier), suffix);
+        for (final offer in product.offersForSupplier(supplier)) {
+          if (offer.terms != null)
+            evaluate(
+              product.forSupplier(supplier, offer.id),
+              '$suffix · ${offer.label}',
+            );
+        }
+      }
     }
     return shortages..sort((a, b) {
       final branch = a.branchName.compareTo(b.branchName);
@@ -936,6 +1026,7 @@ extension OptimaSupplyCatalog on OptimaStore {
           product['supplierIds'] = ids.toList();
           product.remove('supplierId');
           (product['supplierBranchIds'] as Json?)?.remove('$id');
+          (product['supplierTerms'] as Json?)?.remove('$id');
           (product['supplierOffers'] as Json?)?.remove('$id');
         }
       }
@@ -1378,6 +1469,7 @@ extension OptimaSupplyCatalog on OptimaStore {
       final label = product.commonName.isEmpty
           ? product.name
           : product.commonName;
+      final terms = (row['supplierTerms'] as Json?)?.remove('$supplierId');
       final offers = (row['supplierOffers'] as Json?)?.remove('$supplierId');
       final next = _saveCatalogRecord(draft, 'products', null, {
         for (final key in [
@@ -1400,6 +1492,7 @@ extension OptimaSupplyCatalog on OptimaStore {
         'supplierIds': [supplierId],
         'branchIds': branches.toList(),
         'supplierBranchIds': {'$supplierId': branches.toList()},
+        'supplierTerms': {if (terms != null) '$supplierId': terms},
         'supplierOffers': {if (offers != null) '$supplierId': offers},
       });
       row['commonName'] = label;
@@ -1452,6 +1545,7 @@ extension OptimaSupplyCatalog on OptimaStore {
     Map<int, Set<int>>? supplierBranchIds,
     Set<int> warehouseIds = const {},
     ({String group, String note, bool approved, int? pieces})? analog,
+    Json? supplierTerms,
     Map<int, List<SupplySupplierOffer>>? supplierOffers,
   }) {
     _checkSupplyAccess(actor);
@@ -1482,6 +1576,7 @@ extension OptimaSupplyCatalog on OptimaStore {
         (unitsPerOrderMilli != null && !_orderQuantity(unitsPerOrderMilli)) ||
         (supplierPrices != null &&
             !supplierPrices.keys.every(supplierIds.contains)) ||
+        !_validSupplierTerms(supplierTerms, supplierIds) ||
         (supplierOffers != null &&
             !_validSupplyOffers({
               for (final entry in supplierOffers.entries)
@@ -1552,6 +1647,14 @@ extension OptimaSupplyCatalog on OptimaStore {
             ? null
             : unitsPerOrderMilli,
         if (source != null) 'sourceId': source,
+        'supplierTerms': {
+          for (final e
+              in (supplierTerms ??
+                      previous?['supplierTerms'] as Json? ??
+                      <String, dynamic>{})
+                  .entries)
+            if (supplierIds.contains(int.tryParse(e.key))) e.key: e.value,
+        },
         'supplierOffers': {
           for (final entry
               in (supplierOffers ??
@@ -2261,7 +2364,24 @@ extension OptimaSupplyCatalog on OptimaStore {
                     number,
           ))
         throw const OptimaError('documentInternalNumberInUse');
-      _saveCatalogRecord(draft, 'declarations', id, values);
+      final oldProducts = previous == null
+          ? <int>{}
+          : _catalogIntSet(previous, 'productIds', 'productId');
+      final changedSupplier =
+          previous?['supplierId'] != supplierId ||
+          previous?['documentType'] != values['documentType'];
+      final savedId = _saveCatalogRecord(draft, 'declarations', id, values);
+      for (final product in _catalogRecords(draft, 'products')) {
+        _syncTermDocument(
+          product,
+          savedId,
+          supplierId,
+          linked:
+              (values['documentType'] ?? 'eaeu') == 'eaeu' &&
+              selectedProducts.contains(product['id']),
+          attach: changedSupplier || !oldProducts.contains(product['id']),
+        );
+      }
       previous?.remove('file');
       previous?.remove('productId');
       removed = OptimaStore._unreferenced(draft, oldAttachments);
@@ -2650,6 +2770,8 @@ bool _validSupplyCatalog(Json state, bool Function(Object?) validId) {
       return false;
     }
     productSuppliers[product['id'] as int] = supplierIds.toSet();
+    if (!_validSupplierTerms(product['supplierTerms'], supplierIds.toSet()))
+      return false;
     if (!_validSupplyOffers(product['supplierOffers'], supplierIds.toSet()))
       return false;
     final supplierBranches = product['supplierBranchIds'];

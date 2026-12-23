@@ -297,6 +297,8 @@ class _CatalogListState extends State<_CatalogList> {
                       product.commonName,
                       product.name,
                       product.manufacturer,
+                      for (final id in product.supplierIds)
+                        product.forSupplier(id).manufacturer,
                       for (final id in product.supplierIds) suppliers[id] ?? '',
                       for (final offers in product.supplierOffers.values)
                         for (final offer in offers) offer.label,
@@ -404,6 +406,7 @@ class _CatalogListState extends State<_CatalogList> {
             supplierBranchIds:
                 draft.values['supplierBranchIds'] as Map<int, Set<int>>,
             warehouseIds: draft.values['warehouseIds'] as Set<int>,
+            supplierTerms: draft.values['supplierTerms'] as Json,
             supplierOffers:
                 draft.values['supplierOffers']
                     as Map<int, List<SupplySupplierOffer>>,
@@ -710,7 +713,8 @@ class _CatalogListState extends State<_CatalogList> {
     }
     for (final group in groups.values) {
       final first = group.first;
-      if (group.length == 1 && first.commonName.isEmpty) {
+      if (group.length == 1 &&
+          (first.commonName.isEmpty || first.commonName == first.name)) {
         yield _productTile(first);
       } else {
         yield _compactCatalogCard(
@@ -749,7 +753,7 @@ class _CatalogListState extends State<_CatalogList> {
         .map((s) => s.name);
     return _compactCatalogCard('catalog-product-${product.id}', product.name, [
       TextButton.icon(
-        onPressed: busy ? null : () => edit(null, product),
+        onPressed: busy ? null : () => edit(product),
         icon: const Icon(Icons.add),
         label: Text(t('addSupplierVariant')),
       ),
@@ -767,15 +771,16 @@ class _CatalogListState extends State<_CatalogList> {
             ),
           ),
         ),
-      Align(
-        alignment: AlignmentDirectional.centerStart,
-        child: TextButton.icon(
-          icon: const Icon(Icons.link_rounded, size: 18),
-          label: Text(t('documentLinkProduct')),
-          onPressed: busy ? null : () => _linkDocuments(product),
+      if (product.supplierIds.isEmpty)
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: TextButton.icon(
+            icon: const Icon(Icons.link_rounded, size: 18),
+            label: Text(t('documentLinkProduct')),
+            onPressed: busy ? null : () => _linkDocuments(product),
+          ),
         ),
-      ),
-      if (product.manufacturer.isNotEmpty)
+      if (product.supplierIds.isEmpty && product.manufacturer.isNotEmpty)
         Text('${t('productManufacturer')}: ${product.manufacturer}'),
       if (product.analogGroup.isNotEmpty) ...[
         Align(
@@ -790,25 +795,27 @@ class _CatalogListState extends State<_CatalogList> {
         ),
         if (product.analogNote.isNotEmpty) Text(product.analogNote),
       ],
-      Text('${t('catalogUnit')}: ${product.unit}'),
-      Text('${t('productOrderUnit')}: ${product.orderUnit}'),
-      if (product.minimumStock case final minimum?)
-        Text(
-          '${t('stockMinimum')} · ${_formatStorageQuantity(minimum)} ${product.unit}',
-        ),
-      if (product.maximumStock case final maximum?)
-        Text(
-          '${t('stockMaximum')} · ${_formatStorageQuantity(maximum)} ${product.unit}',
-        ),
-      if (product.unitsPerOrderMilli case final factor?)
-        Text(
-          '1 ${product.orderUnit} = '
-          '${_formatStorageQuantity(factor / 1000).replaceFirst(RegExp(r',0$'), '')} ${product.unit}',
-        ),
-      if (product.additionalOrderUnits.isNotEmpty)
-        Text(
-          '${t('productAdditionalOrderUnits')}: ${product.additionalOrderUnits.join(' · ')}',
-        ),
+      if (product.supplierIds.isEmpty) ...[
+        Text('${t('catalogUnit')}: ${product.unit}'),
+        Text('${t('productOrderUnit')}: ${product.orderUnit}'),
+        if (product.minimumStock case final minimum?)
+          Text(
+            '${t('stockMinimum')} · ${_formatStorageQuantity(minimum)} ${product.unit}',
+          ),
+        if (product.maximumStock case final maximum?)
+          Text(
+            '${t('stockMaximum')} · ${_formatStorageQuantity(maximum)} ${product.unit}',
+          ),
+        if (product.unitsPerOrderMilli case final factor?)
+          Text(
+            '1 ${product.orderUnit} = '
+            '${_formatStorageQuantity(factor / 1000).replaceFirst(RegExp(r',0$'), '')} ${product.unit}',
+          ),
+        if (product.additionalOrderUnits.isNotEmpty)
+          Text(
+            '${t('productAdditionalOrderUnits')}: ${product.additionalOrderUnits.join(' · ')}',
+          ),
+      ],
       for (final supplier in catalog.suppliers)
         if (product.supplierIds.contains(supplier.id))
           _productSupplierDetails(product, supplier),
@@ -947,41 +954,25 @@ class _CatalogListState extends State<_CatalogList> {
       );
   }
 
-  Future<void> _splitProduct(
-    SupplyProduct product,
-    SupplySupplier supplier,
-  ) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('${product.name} · ${supplier.name}'),
-        content: Text(t('splitMessage')),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text(t('cancel')),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(t('splitSupplier')),
-          ),
-        ],
-      ),
-    );
-    if (ok == true && mounted)
-      await _applyProductLink(
-        () => widget.store.separateSupplierProduct(
-          Role.development,
-          product.id,
-          supplier.id,
-        ),
-      );
-  }
-
   Widget _productSupplierDetails(
     SupplyProduct product,
     SupplySupplier supplier,
   ) {
+    product = product.forSupplier(supplier.id);
+    String details(SupplyProduct p, Iterable<int> docs) => [
+      if (p.manufacturer.isNotEmpty)
+        '${t('productManufacturer')}: ${p.manufacturer}',
+      '${t('catalogUnit')}: ${p.unit}',
+      '${t('productOrderUnit')}: ${p.orderUnit}',
+      if (p.unitsPerOrderMilli case final factor?)
+        '1 ${p.orderUnit} = ${_formatStorageQuantity(factor / 1000)} ${p.unit}',
+      ...p.additionalOrderUnits,
+      if (p.minimumStock != null) '${t('stockMinimum')} ${p.minimumStock}',
+      if (p.maximumStock != null) '${t('stockMaximum')} ${p.maximumStock}',
+      for (final doc in catalog.declarations)
+        if (docs.contains(doc.id))
+          supplyDocumentTitle(doc, widget.store.language),
+    ].join(' · ');
     final branchIds =
         product.supplierBranchIds[supplier.id] ?? product.branchIds;
     final branches = widget.branches
@@ -1005,15 +996,24 @@ class _CatalogListState extends State<_CatalogList> {
           style: const TextStyle(fontWeight: FontWeight.w600),
         ),
         const SizedBox(height: 3),
-        if (product.supplierIds.length > 1)
-          TextButton(
-            onPressed: busy ? null : () => _splitProduct(product, supplier),
-            child: Text(t('splitSupplier')),
+        Text(
+          details(
+            product,
+            (product.termsFor(supplier.id)?['documentIds'] as List?)
+                    ?.cast<int>() ??
+                catalog.declarations
+                    .where(
+                      (d) =>
+                          d.productIds.contains(product.id) &&
+                          (d.supplierId == null || d.supplierId == supplier.id),
+                    )
+                    .map((d) => d.id),
           ),
+        ),
         Text('${t('catalogPrices')}: ${prices.isEmpty ? '—' : prices}'),
         for (final offer in product.offersForSupplier(supplier.id))
           Text(
-            '${offer.label} · ${offer.price?.format(separator: decimal) ?? '—'} ₸ / ${product.unit}',
+            '${offer.label} · ${offer.price?.format(separator: decimal) ?? '—'} ₸ · ${details(product.forSupplier(supplier.id, offer.id), offer.documentIds)}',
           ),
         Text('${t('catalogBranches')}: ${branches.isEmpty ? '—' : branches}'),
       ],
@@ -1784,6 +1784,7 @@ class _StorageMapPageState extends State<_StorageMapPage> {
         supplierBranchIds:
             draft.values['supplierBranchIds'] as Map<int, Set<int>>,
         warehouseIds: draft.values['warehouseIds'] as Set<int>,
+        supplierTerms: draft.values['supplierTerms'] as Json,
         supplierOffers:
             draft.values['supplierOffers']
                 as Map<int, List<SupplySupplierOffer>>,
@@ -2611,7 +2612,17 @@ class _StorageMapPageState extends State<_StorageMapPage> {
           ),
           SizedBox(height: layout.supplyFilterGap),
           if (shortages.isNotEmpty ||
-              _productsById.values.any((p) => p.minimumStock != null))
+              _productsById.values.any(
+                (p) =>
+                    p.minimumStock != null ||
+                    p.supplierIds.any(
+                      (id) =>
+                          p.termsFor(id)?['minimumStock'] != null ||
+                          p
+                              .offersForSupplier(id)
+                              .any((o) => o.terms?['minimumStock'] != null),
+                    ),
+              ))
             OutlinedButton.icon(
               onPressed: () => _showShortages(shortages),
               icon: const Icon(Icons.inventory_2_outlined, size: 18),
@@ -2962,6 +2973,27 @@ class _CatalogEditorState extends State<_CatalogEditor> {
             .entries)
       entry.key: entry.value.toSet(),
   };
+  final terms = <int, SupplyTermDraft>{};
+  final termDocuments = <int, Set<int>>{};
+  SupplyTermDraft _draft(int id) => terms.putIfAbsent(
+    id,
+    () => SupplyTermDraft(
+      existingProduct?.termsFor(id) ??
+          (existingProduct?.supplierIds.contains(id) == true
+              ? existingProduct!.defaultTerms
+              : {'unit': unit.text.trim().isEmpty ? 'шт' : unit.text.trim()}),
+    ),
+  );
+  Set<int> _docs(int id) => termDocuments.putIfAbsent(id, () {
+    final previous = existingProduct?.termsFor(id)?['documentIds'] as List?;
+    return {
+      for (final d in widget.store.supplyCatalog(Role.development).declarations)
+        if (d.type == SupplyDocumentType.eaeu &&
+            (d.supplierId == null || d.supplierId == id) &&
+            (previous?.contains(d.id) ?? selectedDocuments.contains(d.id)))
+          d.id,
+    };
+  });
   final selectedWarehouseIds = <int>{};
 
   Map<int, Set<int>> get _supplierBranches => {
@@ -3128,85 +3160,82 @@ class _CatalogEditorState extends State<_CatalogEditor> {
         ];
       case CatalogSection.products:
         return [
-          text(commonName, 'commonProductName', 100, allowEmpty: true),
+          text(name, 'commonProductName', 100),
           _productSupplierSelector(catalog),
-          if (productSupplierIds.length > 1) Text(t('sharedLegacy')),
-          text(
-            name,
-            productSupplierIds.isEmpty ? 'catalogName' : 'supplierProductName',
-            100,
-          ),
-          text(manufacturer, 'productManufacturer', 100, allowEmpty: true),
-          text(unit, 'catalogUnit', 24, onChanged: _productUnitChanged),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Text(t('stockLimitsHint')),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: text(
-                  minimumStock,
-                  'stockMinimum',
-                  18,
-                  allowEmpty: true,
-                  keyboard: const TextInputType.numberWithOptions(
-                    decimal: true,
+          if (productSupplierIds.isEmpty) ...[
+            text(manufacturer, 'productManufacturer', 100, allowEmpty: true),
+            text(unit, 'catalogUnit', 24, onChanged: _productUnitChanged),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(t('stockLimitsHint')),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: text(
+                    minimumStock,
+                    'stockMinimum',
+                    18,
+                    allowEmpty: true,
+                    keyboard: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: text(
-                  maximumStock,
-                  'stockMaximum',
-                  18,
-                  allowEmpty: true,
-                  keyboard: const TextInputType.numberWithOptions(
-                    decimal: true,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: text(
+                    maximumStock,
+                    'stockMaximum',
+                    18,
+                    allowEmpty: true,
+                    keyboard: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
                   ),
                 ),
-              ),
-            ],
-          ),
-          text(
-            orderUnit,
-            'productOrderUnit',
-            24,
-            allowEmpty: true,
-            onChanged: _productUnitChanged,
-          ),
-          if (_usesOrderUnitFactor)
+              ],
+            ),
             text(
-              orderUnitFactor,
-              'productOrderUnitFactor',
-              11,
-              keyboard: const TextInputType.numberWithOptions(decimal: true),
+              orderUnit,
+              'productOrderUnit',
+              24,
               allowEmpty: true,
-              helperText: t('productOrderUnitFactorHint', {
-                'unit': unit.text.trim(),
-                'orderUnit': orderUnit.text.trim(),
-              }),
+              onChanged: _productUnitChanged,
             ),
-          Padding(
-            padding: const EdgeInsets.only(bottom: 28),
-            child: TextFormField(
-              controller: additionalOrderUnits,
-              keyboardType: TextInputType.multiline,
-              minLines: 2,
-              maxLines: 4,
-              decoration: InputDecoration(
-                labelText: t('productAdditionalOrderUnits'),
-                helperText: t('productAdditionalOrderUnitsHint'),
-                helperMaxLines: 2,
+            if (_usesOrderUnitFactor)
+              text(
+                orderUnitFactor,
+                'productOrderUnitFactor',
+                11,
+                keyboard: const TextInputType.numberWithOptions(decimal: true),
+                allowEmpty: true,
+                helperText: t('productOrderUnitFactorHint', {
+                  'unit': unit.text.trim(),
+                  'orderUnit': orderUnit.text.trim(),
+                }),
               ),
-              validator: (_) => _extraOrderUnits.any((unit) => unit.length > 24)
-                  ? t('productAdditionalOrderUnitsInvalid')
-                  : null,
+            Padding(
+              padding: const EdgeInsets.only(bottom: 28),
+              child: TextFormField(
+                controller: additionalOrderUnits,
+                keyboardType: TextInputType.multiline,
+                minLines: 2,
+                maxLines: 4,
+                decoration: InputDecoration(
+                  labelText: t('productAdditionalOrderUnits'),
+                  helperText: t('productAdditionalOrderUnitsHint'),
+                  helperMaxLines: 2,
+                ),
+                validator: (_) =>
+                    _extraOrderUnits.any((unit) => unit.length > 24)
+                    ? t('productAdditionalOrderUnitsInvalid')
+                    : null,
+              ),
             ),
-          ),
+          ],
           ..._productAnalogFields(catalog),
           _productWarehouseSelector(catalog),
         ];
@@ -3343,53 +3372,52 @@ class _CatalogEditorState extends State<_CatalogEditor> {
                 )
               : const SizedBox.shrink(),
         ),
-      if (productSupplierIds.isEmpty)
-        Padding(
-          padding: const EdgeInsets.only(top: 12, bottom: 28),
-          child: Autocomplete<SupplySupplier>(
-            displayStringForOption: (supplier) => supplier.name,
-            optionsBuilder: (value) {
-              final query = value.text.trim().toLowerCase();
-              final used = {
-                if (widget.family != null)
-                  for (final item in catalog.products)
-                    if (item.familyId == widget.family!.familyId)
-                      ...item.supplierIds,
-              };
-              return catalog.suppliers
-                  .where(
-                    (supplier) =>
-                        supplier.name.toLowerCase().contains(query) &&
-                        !productSupplierIds.contains(supplier.id) &&
-                        !used.contains(supplier.id),
-                  )
-                  .take(12);
-            },
-            onSelected: (supplier) {
-              productSupplierSearchController?.clear();
-              setState(() => productSupplierIds.add(supplier.id));
-            },
-            fieldViewBuilder: (context, controller, focusNode, submit) {
-              productSupplierSearchController = controller;
-              return TextField(
-                controller: controller,
-                focusNode: focusNode,
-                onSubmitted: (_) => submit(),
-                decoration: InputDecoration(
-                  labelText: t('supplierSearchPrefix'),
-                  prefixIcon: const Icon(Icons.search_rounded),
-                ),
-              );
-            },
-            optionsViewBuilder: (context, onSelected, options) =>
-                _autocompleteOptions(
-                  context,
-                  options,
-                  (supplier) => supplier.name,
-                  onSelected,
-                ),
-          ),
+      Padding(
+        padding: const EdgeInsets.only(top: 12, bottom: 28),
+        child: Autocomplete<SupplySupplier>(
+          displayStringForOption: (supplier) => supplier.name,
+          optionsBuilder: (value) {
+            final query = value.text.trim().toLowerCase();
+            final used = {
+              if (widget.family != null)
+                for (final item in catalog.products)
+                  if (item.familyId == widget.family!.familyId)
+                    ...item.supplierIds,
+            };
+            return catalog.suppliers
+                .where(
+                  (supplier) =>
+                      supplier.name.toLowerCase().contains(query) &&
+                      !productSupplierIds.contains(supplier.id) &&
+                      !used.contains(supplier.id),
+                )
+                .take(12);
+          },
+          onSelected: (supplier) {
+            productSupplierSearchController?.clear();
+            setState(() => productSupplierIds.add(supplier.id));
+          },
+          fieldViewBuilder: (context, controller, focusNode, submit) {
+            productSupplierSearchController = controller;
+            return TextField(
+              controller: controller,
+              focusNode: focusNode,
+              onSubmitted: (_) => submit(),
+              decoration: InputDecoration(
+                labelText: t('supplierSearchPrefix'),
+                prefixIcon: const Icon(Icons.search_rounded),
+              ),
+            );
+          },
+          optionsViewBuilder: (context, onSelected, options) =>
+              _autocompleteOptions(
+                context,
+                options,
+                (supplier) => supplier.name,
+                onSelected,
+              ),
         ),
+      ),
       for (final supplier in catalog.suppliers)
         if (productSupplierIds.contains(supplier.id))
           _productSupplier(supplier),
@@ -3443,19 +3471,19 @@ class _CatalogEditorState extends State<_CatalogEditor> {
           onChanged: (value) => setState(() => analogApproved = value),
         ),
       ],
-      const SizedBox(height: 12),
-      TextFormField(
-        controller: piecesPerPriceUnit,
-        keyboardType: TextInputType.number,
-        decoration: InputDecoration(labelText: t('analogPieces')),
-        validator: (text) {
-          if (text == null || text.trim().isEmpty) return null;
-          final pieces = int.tryParse(text.trim());
-          return pieces == null || pieces < 1 || pieces > 1000000
-              ? t('analogPiecesInvalid')
-              : null;
-        },
-      ),
+      if (productSupplierIds.isEmpty)
+        TextFormField(
+          controller: piecesPerPriceUnit,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(labelText: t('analogPieces')),
+          validator: (text) {
+            if (text == null || text.trim().isEmpty) return null;
+            final pieces = int.tryParse(text.trim());
+            return pieces == null || pieces < 1 || pieces > 1000000
+                ? t('analogPiecesInvalid')
+                : null;
+          },
+        ),
     ];
   }
 
@@ -3523,14 +3551,15 @@ class _CatalogEditorState extends State<_CatalogEditor> {
         .declarations
         .where(
           (doc) =>
-              (doc.supplierId == null || doc.supplierId == supplierId) &&
-              (doc.documentNumber.isNotEmpty || doc.internalNumber.isNotEmpty),
+              doc.type == SupplyDocumentType.eaeu &&
+              (doc.supplierId == null || doc.supplierId == supplierId),
         );
     final result = await editSupplyOffer(
       context,
       widget.store,
       source,
       documents,
+      _draft(supplierId).read(),
     );
     if (result == null || !mounted) return;
     setState(() {
@@ -3556,7 +3585,7 @@ class _CatalogEditorState extends State<_CatalogEditor> {
         .toList();
     return ExpansionTile(
       title: Text(
-        '${t("catalogDeclarations")} · ${docs.where((d) => selectedDocuments.contains(d.id)).length}',
+        '${t("catalogDeclarations")} · ${docs.where((d) => _docs(supplier.id).contains(d.id)).length}',
       ),
       tilePadding: EdgeInsets.zero,
       children: [
@@ -3567,12 +3596,12 @@ class _CatalogEditorState extends State<_CatalogEditor> {
             contentPadding: EdgeInsets.zero,
             title: Text(supplyDocumentTitle(doc, widget.store.language)),
             subtitle: Text(doc.organization),
-            value: selectedDocuments.contains(doc.id),
+            value: _docs(supplier.id).contains(doc.id),
             onChanged: (checked) => setState(() {
               if (checked == true) {
-                selectedDocuments.add(doc.id);
+                _docs(supplier.id).add(doc.id);
               } else {
-                selectedDocuments.remove(doc.id);
+                _docs(supplier.id).remove(doc.id);
               }
             }),
           ),
@@ -3692,7 +3721,7 @@ class _CatalogEditorState extends State<_CatalogEditor> {
               ],
             ),
             _documentPicker(supplier),
-            _scheduleEditor(supplier, branches),
+
             for (final (index, controller) in _supplierPrices(
               supplier.id,
             ).indexed)
@@ -3726,6 +3755,8 @@ class _CatalogEditorState extends State<_CatalogEditor> {
                     ),
                 ],
               ),
+            SupplyTermFields(_draft(supplier.id), widget.store),
+            _scheduleEditor(supplier, branches),
             for (final offer
                 in productOffers[supplier.id] ?? const <SupplySupplierOffer>[])
               ListTile(
@@ -3733,7 +3764,7 @@ class _CatalogEditorState extends State<_CatalogEditor> {
                 contentPadding: EdgeInsets.zero,
                 title: Text(offer.label),
                 subtitle: Text(
-                  '${offer.price?.format() ?? '—'} ₸${offer.approxWeightMilli == null ? '' : ' · ~${offer.approxWeightMilli! / 1000} кг'}',
+                  '${offer.price?.format() ?? '—'} ₸ / ${offer.terms?['unit'] ?? _draft(supplier.id).unit}${offer.approxWeightMilli == null ? '' : ' · ~${offer.approxWeightMilli! / 1000} кг'}',
                 ),
                 onTap: () => _editOffer(supplier.id, offer),
                 trailing: IconButton(
@@ -3857,9 +3888,30 @@ class _CatalogEditorState extends State<_CatalogEditor> {
           }
           if (unique.isNotEmpty) prices[id] = unique.values.toList();
         }
+        if (productSupplierIds.isNotEmpty) {
+          final primary = _draft(productSupplierIds.first);
+          if (unit.text.trim().isEmpty || productSupplierIds.length == 1)
+            unit.text = primary.unit;
+          orderUnit.text = sameSupplyOrderUnit(unit.text, primary.unit)
+              ? primary.order
+              : unit.text;
+          orderUnitFactor.text = primary.factor;
+          manufacturer.text = primary.maker;
+          additionalOrderUnits.text = primary.extras;
+          minimumStock.text = primary.minimum;
+          maximumStock.text = primary.maximum;
+          piecesPerPriceUnit.text = primary.pieces;
+        }
         values.addAll({
           'commonName': commonName.text.trim(),
-          'declarationIds': selectedDocuments,
+          'declarationIds': productSupplierIds.isEmpty
+              ? selectedDocuments
+              : <int>{for (final id in productSupplierIds) ..._docs(id)},
+          'supplierTerms': <String, dynamic>{
+            for (final id in productSupplierIds)
+              '$id': {..._draft(id).read(), 'documentIds': _docs(id).toList()},
+          },
+
           'scheduleChanges': <int, Map<int, SupplySchedule>>{
             for (final id in productSupplierIds)
               if (scheduleChanges.containsKey(id)) id: scheduleChanges[id]!,

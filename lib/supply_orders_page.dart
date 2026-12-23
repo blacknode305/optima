@@ -824,11 +824,14 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
         final offers = product.offersForSupplier(supplier.id);
         if (entry.offerId != '' &&
             !offers.any((offer) => offer.id == entry.offerId)) {
-          entry.offerId = offers.firstOrNull?.id;
+          entry.offerId = product.termsFor(supplier.id) != null
+              ? ''
+              : offers.firstOrNull?.id;
         }
       }
       if (entry?.orderUnit case final selected?) {
-        if (!supplyOrderUnits(product).contains(selected))
+        if (!supplyOrderUnits(product.forSupplier(supplier.id, entry?.offerId))
+            .contains(selected))
           entry!.orderUnit = null;
       }
       if (entry?.selectedPrice case final price?) {
@@ -917,10 +920,12 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
                     draft.putIfAbsent(
                       product.id,
                       () => _OrderEntry()
-                        ..offerId = product
-                            .offersForSupplier(supplier.id)
-                            .firstOrNull
-                            ?.id,
+                        ..offerId = product.termsFor(supplier.id) != null
+                            ? ''
+                            : product
+                                  .offersForSupplier(supplier.id)
+                                  .firstOrNull
+                                  ?.id,
                     ),
                     stock[product.id] ?? const {},
                     editStock: () async {
@@ -960,7 +965,7 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
                     ),
               copyProductList: () => _copyOrderRows([
                 for (final product in products)
-                  '${product.name} — ${supplyPriceUnit(product)}',
+                  '${product.name} — ${supplyPriceUnit(product.forSupplier(supplier.id, draft[product.id]?.offerId))}',
               ], 'orderProductListCopied'),
             ),
           ),
@@ -1251,6 +1256,7 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
   }) {
     final layout = OptimaLayout.of(context);
     final inputKey = '${key.branchId}-${key.supplierId}-${product.id}';
+    product = product.forSupplier(key.supplierId, entry.offerId);
     final units = supplyOrderUnits(product);
     final orderUnit = entry.orderUnit ?? units.first;
     final priceUnit = supplyPriceUnit(product);
@@ -1351,7 +1357,13 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
                 items: [
                   DropdownMenuItem(
                     value: '',
-                    child: Text(t('supplyOfferStandard')),
+                    child: Text(
+                      [
+                        t('supplyOfferStandard'),
+                        product.termsFor(key.supplierId)?['manufacturer'] ?? '',
+                      ].where((s) => s.isNotEmpty).join(' · '),
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                   for (final item in offers)
                     DropdownMenuItem(
@@ -1362,6 +1374,7 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
                 onChanged: enabled
                     ? (value) => update(() {
                         entry.offerId = value;
+                        entry.orderUnit = null;
                         entry.selectedPrice = null;
                       })
                     : null,
@@ -1562,7 +1575,10 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
                       for (final price in option.product.pricesForSupplier(
                         option.supplier.id,
                       ))
-                        _analogPrice(option.product, price),
+                        _analogPrice(
+                          option.product.forSupplier(option.supplier.id),
+                          price,
+                        ),
                   ].join('\n'),
                 ),
                 onTap: source.analogApproved && option.product.analogApproved
@@ -1585,7 +1601,9 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
     if (offer == null || !context.mounted) return null;
     final key = (branchId: sourceKey.branchId, supplierId: offer.supplier.id);
     final existing = _drafts[key]?[offer.product.id];
-    final units = supplyOrderUnits(offer.product);
+    final units = supplyOrderUnits(
+      offer.product.forSupplier(offer.supplier.id, existing?.offerId),
+    );
     var unit = units.contains(existing?.orderUnit)
         ? existing!.orderUnit!
         : units.first;
@@ -1605,7 +1623,7 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
               Text(offer.supplier.name),
               if (sourceEntry.quantity.trim().isNotEmpty)
                 Text(
-                  '${source.name} · ${sourceEntry.quantity} ${sourceEntry.orderUnit ?? supplyOrderUnits(source).first}',
+                  '${source.name} · ${sourceEntry.quantity} ${sourceEntry.orderUnit ?? supplyOrderUnits(source.forSupplier(sourceKey.supplierId, sourceEntry.offerId)).first}',
                 ),
               const SizedBox(height: 12),
               TextFormField(
@@ -1654,6 +1672,7 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
     final target = _drafts
         .putIfAbsent(key, () => {})
         .putIfAbsent(offer.product.id, _OrderEntry.new);
+    target.offerId ??= '';
     target.quantity = quantity.trim();
     target.orderUnit = unit;
     sourceEntry.quantity = '';
@@ -1681,13 +1700,18 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
               supplySupplierServesBranch(supplier, key.branchId),
         )
         .toList();
-    final minimum = suppliers
-        .expand((supplier) => product.pricesForSupplier(supplier.id))
-        .map((price) => price.tenThousandths)
-        .fold<int?>(
-          null,
-          (best, price) => best == null || price < best ? price : best,
-        );
+    final units = suppliers
+        .map((s) => supplyPriceUnit(product.forSupplier(s.id)).toLowerCase())
+        .toSet();
+    final minimum = units.length != 1
+        ? null
+        : suppliers
+              .expand((supplier) => product.pricesForSupplier(supplier.id))
+              .map((price) => price.tenThousandths)
+              .fold<int?>(
+                null,
+                (best, price) => best == null || price < best ? price : best,
+              );
     await showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
@@ -1706,12 +1730,18 @@ class _SupplyOrdersPageState extends State<SupplyOrdersPage>
                 subtitle: _showPrices
                     ? Text(
                         [
-                          if (product.pricesForSupplier(supplier.id).isEmpty)
+                          for (final option in product.offersForSupplier(
+                            supplier.id,
+                          ))
+                            if (option.price case final price?)
+                              '${option.label} · ${price.format(separator: _decimal)} ₸ / ${supplyPriceUnit(product.forSupplier(supplier.id, option.id))}',
+                          if (product.pricesForSupplier(supplier.id).isEmpty &&
+                              product.offersForSupplier(supplier.id).isEmpty)
                             t('orderMissingPrice'),
                           for (final price in product.pricesForSupplier(
                             supplier.id,
                           ))
-                            '${price.format(separator: _decimal)} ₸ / ${supplyPriceUnit(product)}${price.tenThousandths == minimum ? ' · ${t('orderBestPrice')}' : ''}',
+                            '${price.format(separator: _decimal)} ₸ / ${supplyPriceUnit(product.forSupplier(supplier.id))}${price.tenThousandths == minimum ? ' · ${t('orderBestPrice')}' : ''}',
                         ].join('\n'),
                       )
                     : null,
