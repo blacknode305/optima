@@ -1,0 +1,21 @@
+name: Weekly report test
+on:
+  push:
+    branches: [verify/weekly-report-77]
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install stable Flutter
+        run: |
+          git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - run: flutter pub get
+      - run: flutter test test/weekly_report_test.dart
+      - run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/weekly_report.dart lib/weekly_pdf.dart lib/weekly_excel.dart lib/workspace.dart
