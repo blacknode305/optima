@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart' show FilePicker;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -15,6 +16,7 @@ import 'role_directory_page.dart';
 import 'strings.dart';
 import 'supply_page.dart';
 import 'voice_channel.dart';
+import 'weekly_report.dart';
 
 enum _ComposerAction {
   file(AttachmentKind.file, 'attachFile'),
@@ -1642,6 +1644,13 @@ class _OptimaWorkspaceState extends State<OptimaWorkspace>
               onTap: _busy ? null : _upgradeDatabase,
             ),
             ListTile(
+              leading: const Icon(Icons.archive_outlined),
+              title: Text(_t('weeklyZip')),
+              subtitle: Text(_t('weeklyZipHint')),
+              contentPadding: EdgeInsets.zero,
+              onTap: _busy ? null : _saveWeeklyZip,
+            ),
+            ListTile(
               leading: const Icon(Icons.file_upload_outlined),
               title: Text(_t('exportDatabase')),
               contentPadding: EdgeInsets.zero,
@@ -1712,6 +1721,27 @@ class _OptimaWorkspaceState extends State<OptimaWorkspace>
     if (apply != true || !mounted) return;
     await _store.applyDatabaseEditorJson(_role, edited);
     await _databaseChanged('databaseEdited');
+  });
+
+  Future<void> _saveWeeklyZip() => _change(() async {
+    final actor = _role;
+    if (actor != Role.development) throw const OptimaError('noAccess');
+    _toast('reportPreparing');
+    try {
+      final bytes = await weeklyReport(_store, actor);
+      if (!mounted || _role != actor) return;
+      final date = DateTime.now().toIso8601String().split('T').first;
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: _t('weeklyZip'),
+        fileName: 'Optima-$date.zip',
+        bytes: bytes,
+      );
+      if (path != null && mounted) _toast('reportSaved');
+    } on OptimaError {
+      rethrow;
+    } catch (_) {
+      if (mounted) _toast('reportFailed');
+    }
   });
 
   Future<void> _exportDatabase() => _change(() async {
